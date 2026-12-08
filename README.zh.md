@@ -28,11 +28,19 @@ DeepSeek Harness（`dsh`）插件：让普通对话任务与 Goal 任务**只在
 
 ## 安装
 
+从仓库直接安装：
+
 ```
-插件 → 添加插件 → ~/GitHub/dsh-timewindow-runner
+插件 → 添加插件 → https://github.com/Jacendev/dsh-timewindow-runner
 ```
 
-或使用插件管理器：`plugin_manager install_bundle ~/GitHub/dsh-timewindow-runner`。
+或使用插件管理器：
+
+```
+plugin_manager install_bundle https://github.com/Jacendev/dsh-timewindow-runner
+```
+
+插件管理器接受托管仓库 URL（如上）、`github:Jacendev/dsh-timewindow-runner` 简写、npm 包名、tarball，以及绝对路径。相对路径与 `~/` 形式会被拒绝；用本地克隆开发时请传绝对路径。
 
 ## 配置
 
@@ -69,3 +77,7 @@ node --test tests/     # 70 个单元与集成测试
 - `tests/host.test.ts`：用模拟的 Harness context 加载真实插件，覆盖拦截、调度、RPC 与工具。
 
 源码使用可擦除的 TypeScript（Node 类型擦除直接运行），Web 端是纯浏览器模块，无需构建。
+
+## 许可
+
+[MIT](LICENSE) © 2026 Jacendev

@@ -39,15 +39,19 @@ Interception happens at `agent/pre-step`, the only supported place where a step 
 
 The bundle is a source directory; no build step is involved (the Host modules are TypeScript executed through Node's type stripping, the Web half is a plain browser module).
 
+Install it from the repository:
+
 ```
-Plugins → Add plugin → ~/GitHub/dsh-timewindow-runner
+Plugins → Add plugin → https://github.com/Jacendev/dsh-timewindow-runner
 ```
 
 or, with the plugin manager available:
 
 ```
-plugin_manager install_bundle ~/GitHub/dsh-timewindow-runner
+plugin_manager install_bundle https://github.com/Jacendev/dsh-timewindow-runner
 ```
+
+The plugin manager takes a hosted repository URL as above, its `github:Jacendev/dsh-timewindow-runner` shorthand, an npm spec, a tarball, or an absolute path. A relative path, and a `~/` form, is refused — to develop against a local clone, pass that clone's absolute path.
 
 `cordis.patch.yml` inserts one Host row. `locale/en.json` and `locale/zh.json` carry the Plugin Manager title, description, and detail page.
 
@@ -86,3 +90,7 @@ node --test tests/     # 70 unit and integration tests
 `tests/timewindow.test.ts` covers interval boundaries, overnight windows, exact next-start timestamps, and DST changes. `tests/state-machine.test.ts` covers queueing, dispatch, checkpoint pause, restart recovery, and store durability. `tests/host.test.ts` loads the real plugin against a fake Harness context and exercises interception, scheduling, RPC, and the tool.
 
 `tsconfig.json` is for editors only (`noEmit`, `erasableSyntaxOnly`): the runtime relies on Node's type stripping, so source files stay erasable and no build output is shipped.
+
+## License
+
+[MIT](LICENSE) © 2026 Jacendev
