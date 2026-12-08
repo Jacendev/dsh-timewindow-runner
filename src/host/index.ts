@@ -26,8 +26,8 @@ import { createTimeWindowTool } from './tool.ts';
 
 export const name = 'dsh-timewindow-runner';
 
-/** The agent registry is the only service this plugin cannot work without. */
-export const inject = ['agents'];
+/** The agent registry and the Cordis timer service (scheduler tick). */
+export const inject = ['agents', 'timer'];
 
 interface ServicesLike extends HostContextLike {
   agents: {
@@ -51,14 +51,19 @@ export interface TimeWindowRunnerConfig {
   resumeRunningTasks?: boolean;
   /** Bound on finished tasks kept in the state file. */
   historyLimit?: number;
-  /** Absolute route prefix for the Web half. */
-  routePrefix?: string;
+  /** Injectable clock (tests); defaults to `Date.now`. */
+  now?: () => number;
 }
 
 function loggerOf(ctx: ServicesLike): LoggerLike {
-  const raw = ctx.logger as
-    | { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void }
-    | undefined;
+  // Accessing an uninjected Cordis service throws, so a missing logger must
+  // never be fatal for the whole plugin load.
+  let raw: { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void } | undefined;
+  try {
+    raw = ctx.logger as typeof raw;
+  } catch {
+    raw = undefined;
+  }
   return {
     warn: (message, ...rest) => {
       if (typeof raw?.warn === 'function') raw.warn(message, ...rest.map(stringify));
@@ -80,20 +85,21 @@ function stringify(value: unknown): string {
   }
 }
 
-export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): void {
+export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): () => void {
   const logger = loggerOf(ctx);
   const language = config.language === 'en' ? 'en' : 'zh';
-  const routePrefix = config.routePrefix ?? DEFAULT_ROUTE_PREFIX;
+  const now = config.now ?? (() => Date.now());
 
   const store = new RunnerStore({
     ...(config.statePath ? { filePath: config.statePath } : {}),
     ...(config.executors ? { seed: config.executors } : { seed: DEFAULT_SEED_EXECUTORS }),
+    now,
     logger,
   });
 
   const controller = new RunnerController({
     store,
-    now: () => Date.now(),
+    now,
     language,
     logger,
     ...(config.historyLimit !== undefined ? { historyLimit: config.historyLimit } : {}),
@@ -112,9 +118,19 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): v
       dispatchGoal: (task) => dispatchGoal(task),
     },
     isSessionBusy: (sessionId) => isSessionBusy(sessionId),
+    now,
     ...(config.tickMs !== undefined ? { intervalMs: config.tickMs } : {}),
     setInterval: (callback, ms) => {
-      if (typeof ctx.interval === 'function') return ctx.interval(callback, ms);
+      // `ctx.interval` belongs to Cordis's `timer` service. Reading it without
+      // that service injected throws a fatal "cannot get property" error, so
+      // probe it defensively and fall back to the host timer.
+      try {
+        const interval = ctx.interval;
+        if (typeof interval === 'function') return interval(callback, ms);
+      } catch {
+        // Timer service unavailable; the global timer below keeps the
+        // scheduler alive and its handle is still cleared by scheduler.stop().
+      }
       return globalThis.setInterval(callback, ms);
     },
     clearInterval: (handle) => {
@@ -138,8 +154,12 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): v
 
   /** The agent registry, reached the Cordis way (property first, registry second). */
   function agentsService(): ServicesLike['agents'] | undefined {
-    const direct = (ctx as { agents?: ServicesLike['agents'] }).agents;
-    if (direct && typeof direct.get === 'function') return direct;
+    try {
+      const direct = (ctx as { agents?: ServicesLike['agents'] }).agents;
+      if (direct && typeof direct.get === 'function') return direct;
+    } catch {
+      // Fall through to the registry lookup.
+    }
     return service<ServicesLike['agents']>('agents');
   }
 
@@ -219,6 +239,13 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): v
       messages.push(createUserMessage(text));
     }
     for (const message of messages) deliver(agent, message);
+    // Steering parked before the task ever started is delivered after the
+    // replayed prompt, never before a continuation message.
+    const held = await controller.takeHeldMessages(task.id);
+    for (const raw of held) {
+      const message = normalizeStoredMessage(raw);
+      if (message) deliver(agent, message);
+    }
     await flushSession(agent);
   }
 
@@ -232,15 +259,46 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): v
     const existing = goals.get(agent);
     if (existing) {
       if (existing.phase === 'active') {
+        // Activation is process-local: a Host restart disarms the goal even
+        // though the durable phase stays active. Re-arm it so the round
+        // driver runs; delivering a continuation to a disarmed goal would
+        // settle the turn and then leave the task RUNNING forever.
+        if (existing.activation === 'disarmed' && typeof goals.resume === 'function') {
+          try {
+            goals.resume(agent, { id: existing.id, revision: existing.revision });
+          } catch (error) {
+            await controller.onGoalPhase(task.sessionId, 'blocked', describeError(error), existing.id);
+            return;
+          }
+          await flushSession(agent);
+          return;
+        }
         deliver(agent, continuationMessage(task, language));
         await flushSession(agent);
         return;
       }
       if (existing.phase === 'complete') {
-        throw new Error('该会话的 Goal 已经完成，无法继续推进');
+        await controller.onGoalPhase(task.sessionId, 'complete', '该会话的 Goal 已经完成', existing.id);
+        return;
+      }
+      if (existing.phase === 'blocked') {
+        // A blocked goal needs human attention; auto-resuming it at the next
+        // window would silently override that decision.
+        await controller.onGoalPhase(
+          task.sessionId,
+          'blocked',
+          existing.blockedReason?.message ?? 'Goal 被阻塞',
+          existing.id,
+        );
+        return;
       }
       if (typeof goals.resume !== 'function') throw new Error('Goal 服务不支持恢复');
-      goals.resume(agent, { id: existing.id, revision: existing.revision });
+      try {
+        goals.resume(agent, { id: existing.id, revision: existing.revision });
+      } catch (error) {
+        await controller.onGoalPhase(task.sessionId, 'blocked', describeError(error), existing.id);
+        return;
+      }
       await controller.attachGoalId(task.id, existing.id, existing.maxGoalRounds);
       await flushSession(agent);
       return;
@@ -277,6 +335,7 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): v
         ctx,
         controller,
         language,
+        now,
         logger,
         goals: () => service<GoalsServiceLike>('goals'),
       }),
@@ -302,7 +361,7 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): v
       ...(connection ? { connection } : {}),
       logger,
       language,
-      basePath: routePrefix,
+      basePath: DEFAULT_ROUTE_PREFIX,
     });
   }, 'timewindow-runner: rpc route');
 
@@ -313,24 +372,38 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): v
   }, 'timewindow-runner: agent tool');
 
   // Load, recover interrupted work, then start the 15-second tick.
+  let disposed = false;
+  let canStartScheduler = true;
   void (async () => {
-    const outcome = await store.load();
-    if (outcome.error) logger.warn(`timewindow-runner: state issue: ${outcome.error}`);
-    const recovery = recoverAfterRestart(store.state, Date.now(), {
-      requeueRunning: config.resumeRunningTasks !== false,
-    });
-    if (recovery.requeued.length > 0 || recovery.paused.length > 0) {
-      logger.info?.(
-        `timewindow-runner: recovered ${recovery.requeued.length} interrupted task(s), paused ${recovery.paused.length}`,
-      );
-      await store.update(() => true);
+    try {
+      const outcome = await store.load();
+      if (outcome.error) logger.warn(`timewindow-runner: state issue: ${outcome.error}`);
+      if (store.readFailed) {
+        // Writes are refused until the file can be read; the scheduler would
+        // only fail every claim, so keep the queue but do not start it.
+        logger.warn('timewindow-runner: state file is unreadable; scheduler not started');
+        canStartScheduler = false;
+        return;
+      }
+      const recovery = recoverAfterRestart(store.state, now(), {
+        requeueRunning: config.resumeRunningTasks !== false,
+      });
+      if (recovery.requeued.length > 0 || recovery.paused.length > 0) {
+        logger.info?.(
+          `timewindow-runner: recovered ${recovery.requeued.length} interrupted task(s), paused ${recovery.paused.length}`,
+        );
+        await store.update(() => true);
+      }
+    } catch (error: unknown) {
+      logger.warn(`timewindow-runner: startup failed: ${describeError(error)}`);
+    } finally {
+      // A failed recovery write must not leave the scheduler absent forever.
+      if (!disposed && canStartScheduler) scheduler.start();
     }
-    scheduler.start();
-  })().catch((error: unknown) => {
-    logger.warn(`timewindow-runner: startup failed: ${describeError(error)}`);
-  });
+  })();
 
   return () => {
+    disposed = true;
     scheduler.stop();
     for (const dispose of disposers.splice(0).reverse()) {
       try {

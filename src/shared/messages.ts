@@ -41,9 +41,11 @@ export function createUserMessage(
 }
 
 /** Concatenate the text blocks of one message. */
-export function messageText(message: Pick<UserMessageLike, 'content'> | undefined): string {
-  if (!message || !Array.isArray(message.content)) return '';
-  return message.content
+export function messageText(message: unknown): string {
+  if (typeof message !== 'object' || message === null) return '';
+  const content = (message as { content?: unknown }).content;
+  if (!Array.isArray(content)) return '';
+  return (content as MessageContentLike[])
     .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text as string)
     .join('\n')

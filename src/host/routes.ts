@@ -93,12 +93,24 @@ function readPolicy(source: Record<string, unknown>, key: string): OverflowPolic
  */
 export function registerRoutes(deps: RoutesDeps): () => void {
   const { controller, webServer } = deps;
-  const basePath = deps.basePath ?? DEFAULT_ROUTE_PREFIX;
+  // Normalize once: the registered prefix and the op slice must agree, and a
+  // trailing slash in the config must not shift every operation name by one.
+  const basePath = (deps.basePath ?? DEFAULT_ROUTE_PREFIX).replace(/\/+$/, '') || DEFAULT_ROUTE_PREFIX;
   const language = deps.language ?? 'zh';
   const logger = deps.logger;
+  let warnedMissingConnection = false;
 
   const authorize = (req: ServerRequestLike, res: ServerResponseLike): boolean => {
-    if (!deps.connection) return false;
+    if (!deps.connection) {
+      // Fail closed: the connection fence is what authenticates the request.
+      if (!warnedMissingConnection) {
+        warnedMissingConnection = true;
+        logger?.warn('timewindow-runner: connection service unavailable; rejecting route requests');
+      }
+      res.statusCode = 403;
+      res.end();
+      return true;
+    }
     try {
       const rejection = deps.connection.requestRejection({ headers: req.headers });
       if (rejection === undefined) return false;
@@ -114,7 +126,7 @@ export function registerRoutes(deps: RoutesDeps): () => void {
   };
 
   const sessionState = (sessionId: string | undefined): Record<string, unknown> => {
-    const status = controller.status();
+    const status = controller.status(sessionId);
     return {
       status,
       selection: sessionId ? controller.getSessionSelection(sessionId) : null,
@@ -177,8 +189,10 @@ export function registerRoutes(deps: RoutesDeps): () => void {
         if (!policy) throw new ValidationError('缺少超窗策略');
         return controller.setTaskPolicy(id, policy);
       }
-      case 'clear-finished':
-        return { cleared: await controller.clearFinished() };
+      case 'clear-finished': {
+        const sessionId = readString(body, 'sessionId') ?? query.get('sessionId') ?? undefined;
+        return { cleared: await controller.clearFinished(sessionId) };
+      }
       case 'tasks':
         return controller.taskViews({ includeFinished: body.includeFinished === true });
       default:
@@ -219,14 +233,9 @@ export function registerRoutes(deps: RoutesDeps): () => void {
     kind: 'prefix',
     // The web server matches `path === prefix || path.startsWith(`${prefix}/`)`,
     // so the registered prefix never carries a trailing slash.
-    path: basePath.replace(/\/+$/, ''),
+    path: basePath,
     handler: handler as never,
   });
-}
-
-/** Document-relative prefix the browser half addresses. */
-export function clientRoutePrefix(basePath: string = DEFAULT_ROUTE_PREFIX): string {
-  return basePath.replace(/^\/+/, '');
 }
 
 /** Localized banner text shared with the client dictionary. */

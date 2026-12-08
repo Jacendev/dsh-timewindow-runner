@@ -81,7 +81,7 @@ export interface QueuedTask {
   windowOpenedAt?: number;
   pausedAt?: number;
   completedAt?: number;
-  /** Number of times a dispatch failed and the task was retried. */
+  /** Consecutive dispatch failures; a successful dispatch resets it to zero. */
   attempts?: number;
   /**
    * How the next dispatch must deliver work: replay the original message
@@ -89,8 +89,18 @@ export interface QueuedTask {
    * (`resume`).
    */
   dispatchMode?: 'initial' | 'resume';
-  /** Id of the admitted message, so a re-claim can be recognised. */
-  messageId?: string;
+  /**
+   * True once the agent loop admitted at least one model step for this task.
+   * A task parked before its first step must replay the original prompt, not
+   * ask the model to continue work that never started.
+   */
+  startedWork?: boolean;
+  /**
+   * Set by a manual "run now": the window gate lets this task run until it
+   * settles, even though its window is closed. Never persisted across a
+   * Host restart (the manual intent is stale by then).
+   */
+  windowBypass?: boolean;
   /** Jump-the-queue marker for work recovered after a Host restart. */
   priority?: number;
   lastError?: string;
@@ -202,6 +212,8 @@ export interface SubmitTaskInput {
   prompt: string;
   goalObjective?: string;
   maxSteps?: number;
+  /** Goal this task was queued for, when known at submission time. */
+  goalId?: string;
   /** Full user message to replay later (chat tasks). */
   message?: unknown;
 }

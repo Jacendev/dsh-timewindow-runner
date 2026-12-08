@@ -16,6 +16,7 @@ import { RunnerController } from '../src/host/controller.ts';
 import {
   Scheduler,
   countByStatus,
+  markDispatched,
   recoverAfterRestart,
   selectDispatchable,
   sortTasks,
@@ -234,7 +235,8 @@ describe('submission and scheduling', () => {
     assert.equal(await h.scheduler.tick(), 1);
     assert.equal(h.dispatches.length, 1);
     assert.equal(h.store.state.tasks[0]?.status, 'RUNNING');
-    assert.equal(h.store.state.tasks[0]?.attempts, 1);
+    // `attempts` counts consecutive failures; a successful dispatch leaves none.
+    assert.equal(h.store.state.tasks[0]?.attempts ?? 0, 0);
   });
 
   it('starts immediately when submitted inside the window', async () => {
@@ -317,7 +319,7 @@ describe('submission and scheduling', () => {
 });
 
 describe('checkpoints', () => {
-  it('keeps running under the continue policy after the window closes', async () => {
+  it('parks a running task with the reason the gate records', async () => {
     const h = await harness();
     const night = executorId(h, '夜间错峰档');
     h.clock.set('2026-12-08T20:00:00');
@@ -325,53 +327,60 @@ describe('checkpoints', () => {
       sessionId: 's1',
       kind: 'chat',
       executorId: night,
-      overflowPolicy: 'continue',
+      overflowPolicy: 'pause',
       prompt: 'long job',
     });
-    assert.equal(task?.status, 'RUNNING');
-    h.clock.set('2026-12-09T09:30:00');
-    assert.equal(h.controller.checkpoint('s1').action, 'continue');
-    assert.equal(h.store.state.tasks[0]?.status, 'RUNNING');
+    assert.ok(task);
+    await h.controller.markTaskStarted(task.id);
+    h.clock.set('2026-12-09T09:00:00');
+    const paused = await h.controller.pauseTask(task.id, '已离开窗口');
+    assert.equal(paused?.status, 'PAUSED_OUT_OF_WINDOW');
+    assert.equal(h.store.state.tasks[0]?.lastError, '已离开窗口');
+    assert.equal(h.store.state.tasks[0]?.startedWork, true);
   });
 
-  it('parks a running task at a checkpoint under the pause policy', async () => {
+  it('resumes a parked task as a continuation when it had started', async () => {
     const h = await harness();
     const night = executorId(h, '夜间错峰档');
     h.clock.set('2026-12-08T20:00:00');
-    await h.controller.submitTask({
+    const task = await h.controller.submitTask({
       sessionId: 's1',
       kind: 'chat',
       executorId: night,
       overflowPolicy: 'pause',
       prompt: 'long job',
     });
+    await h.controller.markTaskStarted(task!.id);
     h.clock.set('2026-12-09T09:00:00');
-    const result = h.controller.checkpoint('s1');
-    assert.equal(result.action, 'pause');
-    await h.store.flush();
-    assert.equal(h.store.state.tasks[0]?.status, 'PAUSED_OUT_OF_WINDOW');
-    assert.equal(result.nextOpenAt, shanghai('2026-12-09T18:00:00'));
-  });
-
-  it('resumes the parked task when the window reopens', async () => {
-    const h = await harness();
-    const night = executorId(h, '夜间错峰档');
-    h.clock.set('2026-12-08T20:00:00');
-    await h.controller.submitTask({
-      sessionId: 's1',
-      kind: 'chat',
-      executorId: night,
-      overflowPolicy: 'pause',
-      prompt: 'long job',
-    });
-    h.clock.set('2026-12-09T09:00:00');
-    h.controller.checkpoint('s1');
-    await h.store.flush();
+    await h.controller.pauseTask(task!.id, 'closed');
     assert.equal(await h.scheduler.tick(), 0);
 
     h.clock.set('2026-12-09T18:00:00');
     assert.equal(await h.scheduler.tick(), 1);
     assert.equal(h.store.state.tasks[0]?.status, 'RUNNING');
+    assert.equal(h.store.state.tasks[0]?.dispatchMode, 'resume');
+  });
+
+  it('replays the original prompt when the task never reached a model step', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    h.clock.set('2026-12-08T20:00:00');
+    const task = await h.controller.submitTask({
+      sessionId: 's1',
+      kind: 'chat',
+      executorId: night,
+      overflowPolicy: 'pause',
+      prompt: 'never ran',
+    });
+    // Parked before the first pre-step: no model step was admitted.
+    h.clock.set('2026-12-09T09:00:00');
+    await h.controller.pauseTask(task!.id, 'closed');
+    assert.equal((await h.scheduler.tick()), 0);
+
+    h.clock.set('2026-12-09T18:00:00');
+    assert.equal(await h.scheduler.tick(), 1);
+    assert.equal(h.store.state.tasks[0]?.status, 'RUNNING');
+    assert.equal(h.store.state.tasks[0]?.dispatchMode, 'initial');
   });
 });
 
@@ -536,5 +545,233 @@ describe('selection helpers', () => {
       { id: 'd', sessionId: 's', kind: 'chat', executorId: 'e', overflowPolicy: 'pause', status: 'COMPLETED', createdAt: 4 },
     ];
     assert.deepEqual(countByStatus(tasks), { queued: 1, paused: 1, running: 1, total: 3 });
+  });
+});
+
+describe('regression fixes', () => {
+  it('marks a dispatch as a resume only when work had already started', () => {
+    const make = (startedWork?: boolean): QueuedTask => ({
+      id: 't',
+      sessionId: 's',
+      kind: 'chat',
+      executorId: 'e',
+      overflowPolicy: 'pause',
+      status: 'QUEUED_WAITING',
+      createdAt: 1,
+      chatPayload: { prompt: 'x' },
+      ...(startedWork === undefined ? {} : { startedWork }),
+    });
+    const fresh = markDispatched(make(), 10);
+    assert.equal(fresh.dispatchMode, 'initial');
+    assert.equal(fresh.attempts ?? 0, 0);
+    const resumed = markDispatched(make(true), 10);
+    assert.equal(resumed.dispatchMode, 'resume');
+  });
+
+  it('keeps startedWork across a state reload', () => {
+    const state = normalizeState({
+      tasks: [
+        {
+          id: 't',
+          sessionId: 's',
+          kind: 'chat',
+          status: 'RUNNING',
+          startedWork: true,
+          chatPayload: { prompt: 'x' },
+        },
+      ],
+    });
+    assert.equal(state.tasks[0]?.startedWork, true);
+  });
+
+  it('fails a task only after three consecutive dispatch failures', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    const task = await h.controller.submitTask({
+      sessionId: 's1',
+      kind: 'chat',
+      executorId: night,
+      prompt: 'boom',
+    });
+    h.controller.setHooks({
+      dispatchChat: async () => {
+        throw new Error('boom');
+      },
+      dispatchGoal: async () => {
+        throw new Error('boom');
+      },
+    });
+    await h.controller.runNow(task!.id);
+    assert.equal(h.store.state.tasks[0]?.status, 'PAUSED_OUT_OF_WINDOW');
+    assert.equal(h.store.state.tasks[0]?.attempts, 1);
+    await h.controller.runNow(task!.id);
+    assert.equal(h.store.state.tasks[0]?.attempts, 2);
+    await h.controller.runNow(task!.id);
+    assert.equal(h.store.state.tasks[0]?.status, 'FAILED');
+    assert.equal(h.store.state.tasks[0]?.attempts, 3);
+  });
+
+  it('refuses to cancel a running task', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    h.clock.set('2026-12-08T20:00:00');
+    const task = await h.controller.submitTask({
+      sessionId: 's1',
+      kind: 'chat',
+      executorId: night,
+      prompt: 'running',
+    });
+    assert.equal(task?.status, 'RUNNING');
+    await assert.rejects(() => h.controller.cancelTask(task!.id), /正在执行中/);
+  });
+
+  it('scopes recent failures to the requested session', async () => {
+    const h = await harness();
+    const base = h.clock.now;
+    const failed = (id: string, sessionId: string, offset: number): QueuedTask => ({
+      id,
+      sessionId,
+      kind: 'chat',
+      executorId: 'immediate',
+      overflowPolicy: 'pause',
+      status: 'FAILED',
+      createdAt: base + offset,
+      seq: offset + 1,
+      chatPayload: { prompt: id },
+      lastError: 'boom',
+    });
+    await h.store.update((state) => {
+      state.tasks.push(
+        failed('s1-f1', 's1', 1),
+        failed('s1-f2', 's1', 2),
+        failed('s1-f3', 's1', 3),
+        failed('s1-f4', 's1', 4),
+        failed('s2-f1', 's2', 5),
+      );
+      return true;
+    });
+    const s2 = h.controller.status('s2');
+    assert.deepEqual(s2.recentFailures.map((task) => task.id), ['s2-f1']);
+    const s1 = h.controller.status('s1');
+    assert.equal(s1.recentFailures.length, 3);
+    assert.ok(s1.recentFailures.every((task) => task.sessionId === 's1'));
+  });
+
+  it('clears finished rows for one session only', async () => {
+    const h = await harness();
+    const done = (id: string, sessionId: string): QueuedTask => ({
+      id,
+      sessionId,
+      kind: 'chat',
+      executorId: 'immediate',
+      overflowPolicy: 'pause',
+      status: 'COMPLETED',
+      createdAt: 1,
+      chatPayload: { prompt: id },
+    });
+    await h.store.update((state) => {
+      state.tasks.push(done('a', 's1'), done('b', 's2'));
+      return true;
+    });
+    assert.equal(await h.controller.clearFinished('s1'), 1);
+    assert.equal(h.store.state.tasks.length, 1);
+    assert.equal(h.store.state.tasks[0]?.sessionId, 's2');
+  });
+
+  it('binds a new Goal generation to its own executor and policy', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    const noon = executorId(h, '午间档');
+    const first = await h.controller.enqueueGoalTask({
+      sessionId: 's1',
+      executorId: night,
+      overflowPolicy: 'pause',
+      objective: 'old goal',
+      goalId: 'g-old',
+    });
+    const second = await h.controller.enqueueGoalTask({
+      sessionId: 's1',
+      executorId: noon,
+      overflowPolicy: 'continue',
+      objective: 'new goal',
+      goalId: 'g-new',
+    });
+    assert.ok(first);
+    assert.ok(second);
+    assert.notEqual(first.id, second.id);
+    assert.equal(h.controller.findTask(first.id)?.status, 'CANCELLED');
+    assert.equal(second.executorId, noon);
+    assert.equal(second.overflowPolicy, 'continue');
+    assert.equal(second.goalPayload?.goalId, 'g-new');
+    assert.equal(second.goalPayload?.objective, 'new goal');
+
+    // The same Goal refreshes the existing task instead of spawning another.
+    const third = await h.controller.enqueueGoalTask({
+      sessionId: 's1',
+      executorId: night,
+      overflowPolicy: 'pause',
+      objective: 'new goal edited',
+      goalId: 'g-new',
+    });
+    assert.equal(third?.id, second.id);
+    const live = h.controller.findTask(second.id);
+    assert.equal(live?.executorId, night);
+    assert.equal(live?.overflowPolicy, 'pause');
+    assert.equal(live?.goalPayload?.objective, 'new goal edited');
+  });
+
+  it('settles a queued Goal task when its Goal completes or blocks', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    const first = await h.controller.enqueueGoalTask({
+      sessionId: 's1',
+      executorId: night,
+      overflowPolicy: 'pause',
+      objective: 'done elsewhere',
+      goalId: 'g1',
+    });
+    // A phase change for another Goal generation must not settle this task.
+    await h.controller.onGoalPhase('s1', 'complete', undefined, 'other-goal');
+    assert.equal(h.controller.findTask(first!.id)?.status, 'QUEUED_WAITING');
+    await h.controller.onGoalPhase('s1', 'complete', undefined, 'g1');
+    assert.equal(h.controller.findTask(first!.id)?.status, 'COMPLETED');
+
+    const second = await h.controller.enqueueGoalTask({
+      sessionId: 's1',
+      executorId: night,
+      overflowPolicy: 'pause',
+      objective: 'blocked elsewhere',
+      goalId: 'g2',
+    });
+    await h.controller.onGoalPhase('s1', 'blocked', 'needs input');
+    assert.equal(h.controller.findTask(second!.id)?.status, 'FAILED');
+    assert.equal(h.controller.findTask(second!.id)?.lastError, 'needs input');
+  });
+
+  it('cancels a Goal task when its Goal is cleared', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    const task = await h.controller.enqueueGoalTask({
+      sessionId: 's1',
+      executorId: night,
+      overflowPolicy: 'pause',
+      objective: 'cleared',
+      goalId: 'g1',
+    });
+    await h.controller.onGoalCleared('s1', 'g1');
+    assert.equal(h.controller.findTask(task!.id)?.status, 'CANCELLED');
+    assert.equal(h.controller.findTask(task!.id)?.lastError, 'Goal 已清除');
+  });
+
+  it('refuses to persist after a non-ENOENT read failure', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'twr-read-'));
+    tempDirs.push(dir);
+    const blocker = path.join(dir, 'blocker');
+    await writeFile(blocker, 'x', 'utf8');
+    const store = new RunnerStore({ filePath: path.join(blocker, 'state.json'), now: () => 1 });
+    const outcome = await store.load();
+    assert.ok(outcome.error);
+    assert.equal(store.readFailed, true);
+    await assert.rejects(() => store.update(() => true), /refusing to overwrite/);
   });
 });

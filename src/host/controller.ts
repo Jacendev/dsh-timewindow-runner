@@ -34,6 +34,7 @@ import {
 } from '../shared/timewindow.ts';
 import {
   MANUAL_RUNNABLE,
+  MAX_DISPATCH_FAILURES,
   countByStatus,
   isWaitingTask,
   markCancelled,
@@ -55,8 +56,6 @@ export interface ControllerHooks {
   dispatchGoal?(task: QueuedTask): Promise<void>;
   /** True while the session has an admitted turn or a running agent. */
   isSessionBusy?(sessionId: string): boolean;
-  /** Optional user-visible notice, e.g. a chat row saying "queued until 18:00". */
-  notify?(sessionId: string, notice: { title: string; body: string; taskId: string }): void;
 }
 
 export interface ControllerOptions {
@@ -410,13 +409,11 @@ export class RunnerController {
         status: open ? 'RUNNING' : 'QUEUED_WAITING',
         createdAt: now,
         seq: state.seq,
-        ...(input.kind === 'chat' && input.message && typeof (input.message as { id?: unknown }).id === 'string'
-          ? { messageId: (input.message as { id: string }).id }
-          : {}),
         ...(input.kind === 'goal'
           ? {
               goalPayload: {
                 objective: prompt,
+                ...(input.goalId ? { goalId: input.goalId } : {}),
                 ...(typeof input.maxSteps === 'number' ? { maxSteps: input.maxSteps } : {}),
                 currentStep: 0,
               },
@@ -432,15 +429,6 @@ export class RunnerController {
     if (!created) throw new ValidationError('任务入队失败');
     if (created.status === 'RUNNING') {
       await this.#dispatch(created);
-    } else {
-      this.#hooks.notify?.(created.sessionId, {
-        title: this.#language === 'zh' ? '任务已排入时间窗口' : 'Task queued for a time window',
-        body:
-          this.#language === 'zh'
-            ? `将在 ${executor.name} 窗口（${describeWindow(executor, 'zh')}）开启后自动执行。`
-            : `Runs when the “${executor.name}” window (${describeWindow(executor, 'en')}) opens.`,
-        taskId: created.id,
-      });
     }
     return created;
   }
@@ -463,6 +451,9 @@ export class RunnerController {
       const live = state.tasks.find((entry) => entry.id === id);
       if (!live) return false;
       requeue(live, now);
+      // "Run now" overrides the window: the gate must let this task through
+      // until it settles instead of parking it again at the first pre-step.
+      live.windowBypass = true;
       live.priority = 1;
       markDispatched(live, now);
       claimed = { ...live };
@@ -479,13 +470,17 @@ export class RunnerController {
     await this.#store.update((state) => {
       const task = state.tasks.find((entry) => entry.id === id);
       if (!task) return false;
+      // Cancelling does not interrupt a live turn: the UI hides the action for
+      // RUNNING rows, and the RPC/tool must not pretend otherwise.
+      if (task.status === 'RUNNING') {
+        throw new ValidationError('任务正在执行中，无法取消');
+      }
       if (task.status === 'COMPLETED' || task.status === 'CANCELLED') return false;
       markCancelled(task, now);
       cancelled = { ...task };
       return true;
     });
     if (!cancelled) throw new ValidationError('任务不存在或已结束');
-    // Running work is interrupted by the Host hook, not here.
     return cancelled;
   }
 
@@ -504,62 +499,25 @@ export class RunnerController {
     return updated;
   }
 
-  async clearFinished(): Promise<number> {
+  /**
+   * Drop finished rows. When `sessionId` is given only that session's history
+   * is cleared; the queue drawer's "dismiss" must never erase another
+   * session's records.
+   */
+  async clearFinished(sessionId?: string): Promise<number> {
     const before = this.#store.state.tasks.length;
     await this.#store.update((state) => {
-      state.tasks = state.tasks.filter((task) => !FINISHED.includes(task.status));
+      state.tasks = state.tasks.filter(
+        (task) => !FINISHED.includes(task.status) || (sessionId !== undefined && task.sessionId !== sessionId),
+      );
       return true;
     });
     return before - this.#store.state.tasks.length;
   }
 
   /* ---------------------------------------------------------------- *
-   * Checkpoints and dispatch                                         *
+   * Dispatch                                                         *
    * ---------------------------------------------------------------- */
-
-  /**
-   * Safe checkpoint (§4.3.2). Called before a new model step or before the next
-   * Goal round starts, never while a stream is open.
-   *
-   * Returns `'pause'` when the caller must stop auto-advancing; the task is
-   * parked and the scheduler resumes it at the next window opening.
-   */
-  checkpoint(sessionId: string): { action: 'continue' | 'pause'; task?: QueuedTask; nextOpenAt?: number } {
-    const running = this.#store.state.tasks.find(
-      (task) => task.sessionId === sessionId && task.status === 'RUNNING',
-    );
-    if (!running) return { action: 'continue' };
-    if (running.overflowPolicy === 'continue') return { action: 'continue' };
-
-    const executor = this.executor(running.executorId);
-    if (!executor) return { action: 'continue' };
-    const now = this.#now();
-    if (canDispatchNow(now, executor, { policy: 'pause' })) return { action: 'continue' };
-
-    const bounds = windowBounds(executor);
-    const nextOpenAt = bounds
-      ? getNextWindowStart(now, bounds.startMin, bounds.endMin, executor.timezone)
-      : undefined;
-    void this.#parkForCheckpoint(running.id, now, nextOpenAt);
-    return { action: 'pause', task: running, ...(nextOpenAt !== undefined ? { nextOpenAt } : {}) };
-  }
-
-  #parkForCheckpoint(id: string, now: number, nextOpenAt: number | undefined): Promise<void> {
-    return this.#store
-      .update((state) => {
-        const live = state.tasks.find((entry) => entry.id === id);
-        if (!live || live.status !== 'RUNNING') return false;
-        markPaused(live, now);
-        live.lastError =
-          this.#language === 'zh'
-            ? `超出时间窗口，已暂停${nextOpenAt ? `，将于 ${new Date(nextOpenAt).toLocaleString()} 恢复` : ''}`
-            : `Paused after leaving the window${nextOpenAt ? `, resumes ${new Date(nextOpenAt).toLocaleString()}` : ''}`;
-        return true;
-      })
-      .catch((error: unknown) => {
-        this.#logger?.warn('timewindow-runner: failed to park task at a checkpoint', error);
-      });
-  }
 
   /** Called by the Host when a session finishes a turn: mark the task done. */
   async markTaskResult(sessionId: string, outcome: 'completed' | 'failed', message?: string): Promise<void> {
@@ -591,13 +549,28 @@ export class RunnerController {
       await this.#store.update((state) => {
         const live = state.tasks.find((entry) => entry.id === task.id);
         if (!live || live.status !== 'RUNNING') return false;
-        if ((live.attempts ?? 0) >= 3) markFailed(live, this.#now(), message);
+        live.attempts = (live.attempts ?? 0) + 1;
+        if (live.attempts >= MAX_DISPATCH_FAILURES) markFailed(live, this.#now(), message);
         else {
           markPaused(live, this.#now());
           live.lastError = message;
         }
         return true;
       });
+      return;
+    }
+    // A successful dispatch clears the consecutive-failure budget. This is
+    // bookkeeping only: a failure here must not be mistaken for a dispatch
+    // failure of a task that is already running.
+    try {
+      await this.#store.update((state) => {
+        const live = state.tasks.find((entry) => entry.id === task.id);
+        if (!live || live.attempts === undefined || live.attempts === 0) return false;
+        live.attempts = 0;
+        return true;
+      });
+    } catch (error) {
+      this.#logger?.warn('timewindow-runner: could not clear the dispatch-failure budget', error);
     }
   }
 
@@ -654,15 +627,55 @@ export class RunnerController {
         (task.status === 'QUEUED_WAITING' || task.status === 'PAUSED_OUT_OF_WINDOW' || task.status === 'RUNNING'),
     );
     if (existing) {
-      if (input.goalId) {
+      const currentGoalId = existing.goalPayload?.goalId;
+      const differentGoal =
+        input.goalId !== undefined && currentGoalId !== undefined && input.goalId !== currentGoalId;
+      if (!differentGoal) {
+        // Same generation: keep the task, but mirror the latest request so a
+        // changed executor/policy/objective does not stay stale.
         await this.#store.update((state) => {
           const live = state.tasks.find((task) => task.id === existing.id);
-          if (!live || !live.goalPayload || live.goalPayload.goalId === input.goalId) return false;
-          live.goalPayload.goalId = input.goalId;
+          if (!live || !live.goalPayload) return false;
+          let changed = false;
+          if (live.status !== 'RUNNING') {
+            if (live.executorId !== input.executorId) {
+              live.executorId = input.executorId;
+              changed = true;
+            }
+            if (live.overflowPolicy !== input.overflowPolicy) {
+              live.overflowPolicy = input.overflowPolicy;
+              changed = true;
+            }
+          }
+          if (live.goalPayload.objective !== input.objective) {
+            live.goalPayload.objective = input.objective;
+            changed = true;
+          }
+          if (input.maxRounds !== undefined && live.goalPayload.maxSteps !== input.maxRounds) {
+            live.goalPayload.maxSteps = input.maxRounds;
+            changed = true;
+          }
+          if (input.goalId !== undefined && live.goalPayload.goalId !== input.goalId) {
+            live.goalPayload.goalId = input.goalId;
+            changed = true;
+          }
+          return changed;
+        });
+        return this.findTask(existing.id) ?? null;
+      }
+      // A different Goal supersedes the queued one. A running task is settled
+      // by the goal lifecycle; a waiting task is dropped so the new Goal is
+      // bound to its own executor, window, and policy.
+      if (existing.status !== 'RUNNING') {
+        const now = this.#now();
+        await this.#store.update((state) => {
+          const live = state.tasks.find((task) => task.id === existing.id);
+          if (!live || live.status === 'RUNNING' || FINISHED.includes(live.status)) return false;
+          markCancelled(live, now);
+          live.lastError = '已被新的 Goal 替代';
           return true;
         });
       }
-      return this.findTask(existing.id);
     }
     return this.submitTask({
       sessionId: input.sessionId,
@@ -671,6 +684,7 @@ export class RunnerController {
       overflowPolicy: input.overflowPolicy,
       prompt: '',
       goalObjective: input.objective,
+      ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
       ...(input.maxRounds !== undefined ? { maxSteps: input.maxRounds } : {}),
     });
   }
@@ -718,6 +732,18 @@ export class RunnerController {
     return paused;
   }
 
+  /** Record that the agent loop admitted a model step for this task. */
+  async markTaskStarted(taskId: string): Promise<void> {
+    const known = this.findTask(taskId);
+    if (!known || known.status !== 'RUNNING' || known.startedWork === true) return;
+    await this.#store.update((state) => {
+      const task = state.tasks.find((entry) => entry.id === taskId);
+      if (!task || task.status !== 'RUNNING' || task.startedWork === true) return false;
+      task.startedWork = true;
+      return true;
+    });
+  }
+
   /** The agent went idle: the work a chat task dispatched has settled. */
   async onAgentIdle(sessionId: string): Promise<void> {
     const now = this.#now();
@@ -731,12 +757,24 @@ export class RunnerController {
     });
   }
 
-  /** Reflect a Goal phase change onto the task that owns it. */
-  async onGoalPhase(sessionId: string, phase: string, reason?: string): Promise<void> {
+  /**
+   * Reflect a Goal phase change onto the task that owns it. Waiting tasks are
+   * included so a Goal that completes or blocks while its task is still queued
+   * settles instead of dispatching into an impossible state.
+   */
+  async onGoalPhase(sessionId: string, phase: string, reason?: string, goalId?: string): Promise<void> {
     const now = this.#now();
     await this.#store.update((state) => {
       const task = state.tasks.find(
-        (entry) => entry.sessionId === sessionId && entry.kind === 'goal' && entry.status === 'RUNNING',
+        (entry) =>
+          entry.sessionId === sessionId &&
+          entry.kind === 'goal' &&
+          (entry.status === 'RUNNING' ||
+            entry.status === 'QUEUED_WAITING' ||
+            entry.status === 'PAUSED_OUT_OF_WINDOW') &&
+          (goalId === undefined ||
+            entry.goalPayload?.goalId === undefined ||
+            entry.goalPayload.goalId === goalId),
       );
       if (!task) return false;
       if (phase === 'complete') {
@@ -748,11 +786,35 @@ export class RunnerController {
         return true;
       }
       if (phase === 'paused') {
+        // A queued task still waits for its window; only a live run is parked.
+        if (task.status !== 'RUNNING') return false;
         markPaused(task, now);
         task.lastError = reason ?? 'Goal 已暂停';
         return true;
       }
       return false;
+    });
+  }
+
+  /** A Goal tombstone: the task that owned it can never run again. */
+  async onGoalCleared(sessionId: string, goalId?: string): Promise<void> {
+    const now = this.#now();
+    await this.#store.update((state) => {
+      const task = state.tasks.find(
+        (entry) =>
+          entry.sessionId === sessionId &&
+          entry.kind === 'goal' &&
+          (entry.status === 'RUNNING' ||
+            entry.status === 'QUEUED_WAITING' ||
+            entry.status === 'PAUSED_OUT_OF_WINDOW') &&
+          (goalId === undefined ||
+            entry.goalPayload?.goalId === undefined ||
+            entry.goalPayload.goalId === goalId),
+      );
+      if (!task) return false;
+      markCancelled(task, now);
+      task.lastError = 'Goal 已清除';
+      return true;
     });
   }
 
@@ -787,17 +849,21 @@ export class RunnerController {
    * Status                                                           *
    * ---------------------------------------------------------------- */
 
-  status(now: number = this.#now()): RunnerStatusView {
+  status(sessionId?: string, now: number = this.#now()): RunnerStatusView {
     // Failures must stay visible: a task that failed to dispatch is not the
-    // same thing as a task that is simply waiting for its window.
-    const failed = this.taskViews({ statuses: ['FAILED'], includeFinished: true }, now);
+    // same thing as a task that is simply waiting for its window. Scoped to
+    // one session when asked, so another session's failures cannot crowd this
+    // session's retry entry out of the list.
+    const failed = this.taskViews({ statuses: ['FAILED'], includeFinished: true }, now).filter(
+      (task) => sessionId === undefined || task.sessionId === sessionId,
+    );
     return {
       now,
       executors: this.executorViews(now),
       tasks: this.taskViews({ includeFinished: false }, now),
       counts: countByStatus(this.#store.state.tasks),
       defaultExecutorId: this.#defaultExecutorId(),
-      ready: this.#store.loaded,
+      ready: this.#store.loaded && !this.#store.readFailed,
       nextRunAt: nextDispatchAt(this.#store.state.tasks, this.#store.state.executors, now),
       recentFailures: failed.slice(-3).reverse(),
     };
@@ -818,6 +884,10 @@ export class RunnerController {
       if (!MANUAL_RUNNABLE.includes(task.status)) return false;
       requeue(task, now);
       delete task.priority;
+      // A retry starts the task over: replay the prompt instead of asking the
+      // model to continue work from the failed generation.
+      delete task.startedWork;
+      task.attempts = 0;
       retried = { ...task };
       return true;
     });

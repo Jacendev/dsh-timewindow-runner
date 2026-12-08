@@ -176,6 +176,8 @@ window.__ModuleLoader__.load({
         error: null,
         status: null,
         selection: null,
+        /** Session the current `selection` belongs to; null while unknown. */
+        selectionSessionId: null,
         sessionId: null,
         managerOpen: false,
         busyOp: null,
@@ -188,8 +190,11 @@ window.__ModuleLoader__.load({
       const listeners = new Set();
       const sessions = new Map();
       let timer = null;
-      let inflight = null;
       let mounted = 0;
+      // Responses are applied per session and only when they are newer than
+      // the last applied one, so a slow poll cannot overwrite a fresh POST.
+      let refreshSeq = 0;
+      const appliedSeq = new Map();
 
       const emit = () => {
         for (const listener of [...listeners]) listener();
@@ -200,8 +205,8 @@ window.__ModuleLoader__.load({
         emit();
       };
 
-      async function fetchState() {
-        const query = snapshot.sessionId ? `?sessionId=${encodeURIComponent(snapshot.sessionId)}` : '';
+      async function fetchState(sessionId) {
+        const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
         const response = await fetch(`${ROUTE}/state${query}`, { headers: { accept: 'application/json' } });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const payload = await response.json();
@@ -210,24 +215,30 @@ window.__ModuleLoader__.load({
       }
 
       async function refresh() {
-        if (inflight) return inflight;
-        inflight = (async () => {
-          try {
-            const value = await fetchState();
-            patch({
-              ready: true,
-              loading: false,
-              error: null,
-              status: value.status ?? null,
-              selection: value.selection ?? null,
-            });
-          } catch (error) {
-            patch({ loading: false, error: error instanceof Error ? error.message : String(error) });
-          } finally {
-            inflight = null;
-          }
-        })();
-        return inflight;
+        // Never single-flight across sessions: a request for the session the
+        // user just left must not become the answer for the new one.
+        const requestedSessionId = snapshot.sessionId;
+        const key = requestedSessionId ?? '';
+        const seq = ++refreshSeq;
+        try {
+          const value = await fetchState(requestedSessionId);
+          if (requestedSessionId !== snapshot.sessionId) return;
+          if (seq < (appliedSeq.get(key) ?? 0)) return;
+          appliedSeq.set(key, seq);
+          patch({
+            ready: true,
+            loading: false,
+            error: null,
+            status: value.status ?? null,
+            selection: value.selection ?? null,
+            selectionSessionId: requestedSessionId,
+          });
+        } catch (error) {
+          if (requestedSessionId !== snapshot.sessionId) return;
+          if (seq < (appliedSeq.get(key) ?? 0)) return;
+          appliedSeq.set(key, seq);
+          patch({ loading: false, error: error instanceof Error ? error.message : String(error) });
+        }
       }
 
       async function call(op, body) {
@@ -241,6 +252,11 @@ window.__ModuleLoader__.load({
           const payload = await response.json().catch(() => null);
           if (!payload || payload.ok !== true) {
             throw new Error(payload && payload.error ? payload.error : `HTTP ${response.status}`);
+          }
+          // A selection mutation already has its authoritative answer; show it
+          // immediately instead of waiting for the next poll.
+          if (op === 'select' && payload.value && typeof payload.value === 'object' && body && typeof body.sessionId === 'string') {
+            patch({ selection: payload.value, selectionSessionId: body.sessionId });
           }
           await refresh();
           return payload.value;
@@ -301,8 +317,16 @@ window.__ModuleLoader__.load({
             else sessions.set(sessionId, next);
             if (snapshot.sessionId === sessionId && !sessions.has(sessionId)) {
               const fallback = [...sessions.keys()][0] ?? null;
-              patch({ sessionId: fallback });
-              void refresh();
+              // Do not fetch for a null fallback: the refresh for the session
+              // that mounts next must not be answered by a request that has no
+              // session (its selection is always null and would flash the
+              // "immediate" chip for the new session).
+              if (fallback !== null) {
+                patch({ sessionId: fallback });
+                void refresh();
+              } else {
+                patch({ sessionId: null, selection: null, selectionSessionId: null });
+              }
             }
           };
         },
@@ -525,12 +549,15 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = useState(false);
       const anchorRef = useRef(null);
       const status = snapshot.status;
-      const selection = snapshot.selection;
+      // The selection is per session: until the answer for this session
+      // arrives, treat it as unknown instead of showing the previous one.
+      const selectionReady = snapshot.selectionSessionId === sessionId;
+      const selection = selectionReady ? snapshot.selection : null;
       const executors = status?.executors ?? [];
       const counts = status?.counts ?? { queued: 0, paused: 0, running: 0, total: 0 };
       const selected = selection ? executors.find((executor) => executor.id === selection.executorId) : undefined;
-      const isImmediate = !selection || selection.executorId === IMMEDIATE;
-      const unknown = !status;
+      const isImmediate = selectionReady && (!selection || selection.executorId === IMMEDIATE);
+      const unknown = !status || !selectionReady;
       const label = unknown
         ? snapshot.error
           ? t('state.offline')
@@ -557,7 +584,7 @@ window.__ModuleLoader__.load({
 
       const choosePolicy = useCallback(
         async (policy) => {
-          if (!sessionId) return;
+          if (!sessionId || !selectionReady) return;
           try {
             await runner.call('select', {
               sessionId,
@@ -568,7 +595,7 @@ window.__ModuleLoader__.load({
             console.warn('[timewindow-runner] policy change failed', error);
           }
         },
-        [runner, sessionId, selection?.executorId],
+        [runner, sessionId, selectionReady, selection?.executorId],
       );
 
       const tone = unknown ? 'unknown' : isImmediate ? 'immediate' : selection?.open ? 'open' : 'closed';
@@ -608,6 +635,7 @@ window.__ModuleLoader__.load({
                 executors,
                 selection,
                 isImmediate,
+                policyDisabled: !selectionReady,
                 counts,
                 busyOp: snapshot.busyOp,
                 error: snapshot.error,
@@ -625,7 +653,7 @@ window.__ModuleLoader__.load({
     }
 
     function PopoverBody(props) {
-      const { t, executors, selection, isImmediate, counts, onChoose, onChoosePolicy, onManage, error, actionError } = props;
+      const { t, executors, selection, isImmediate, policyDisabled, counts, onChoose, onChoosePolicy, onManage, error, actionError } = props;
       const policy = selection?.overflowPolicy ?? 'pause';
 
       // Arrow keys move between the radio rows; Tab leaves the panel.
@@ -656,6 +684,7 @@ window.__ModuleLoader__.load({
             onKeyDown: onListKeyDown,
           },
           h(OptionRow, {
+            t,
             selected: isImmediate,
             title: t('executor.immediate'),
             description: t('executor.immediateHint'),
@@ -665,6 +694,7 @@ window.__ModuleLoader__.load({
           ...executors.map((executor) =>
             h(OptionRow, {
               key: executor.id,
+              t,
               selected: selection?.executorId === executor.id,
               title: executor.name,
               description: describeExecutor(t, executor),
@@ -687,6 +717,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: `twr-segment-button${policy === 'pause' ? ' twr-segment-on' : ''}`,
               'aria-pressed': policy === 'pause',
+              disabled: policyDisabled === true,
               onClick: () => onChoosePolicy('pause'),
             },
             t('policy.pause'),
@@ -697,6 +728,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: `twr-segment-button${policy === 'continue' ? ' twr-segment-on' : ''}`,
               'aria-pressed': policy === 'continue',
+              disabled: policyDisabled === true,
               onClick: () => onChoosePolicy('continue'),
             },
             t('policy.continue'),
@@ -722,7 +754,7 @@ window.__ModuleLoader__.load({
     }
 
     function OptionRow(props) {
-      const { selected, title, description, onSelect, tone, trailing, disabled } = props;
+      const { t, selected, title, description, onSelect, tone, trailing, disabled } = props;
       return h(
         'button',
         {
@@ -759,9 +791,9 @@ window.__ModuleLoader__.load({
       const actionError = snapshot.actionError;
       if (rows.length === 0 && !actionError) return null;
 
-      const act = async (op, taskId) => {
+      const act = async (op, taskId, extra) => {
         try {
-          await runner.call(op, { taskId });
+          await runner.call(op, { ...(taskId ? { taskId } : {}), ...(extra ?? {}) });
         } catch {
           // The store keeps the message in `actionError`; the banner below shows it.
         }
@@ -790,7 +822,7 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   className: 'twr-text-button twr-dock-clear',
-                  onClick: () => act('clear-finished', null),
+                  onClick: () => act('clear-finished', null, { sessionId }),
                 },
                 t('queue.dismiss'),
               )

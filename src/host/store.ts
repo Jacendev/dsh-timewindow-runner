@@ -142,6 +142,7 @@ function normalizeTask(raw: unknown, now: number): QueuedTask | null {
     ...(typeof raw.pausedAt === 'number' ? { pausedAt: raw.pausedAt } : {}),
     ...(typeof raw.completedAt === 'number' ? { completedAt: raw.completedAt } : {}),
     ...(typeof raw.attempts === 'number' ? { attempts: raw.attempts } : {}),
+    ...(raw.startedWork === true ? { startedWork: true } : {}),
     ...(typeof raw.lastError === 'string' ? { lastError: raw.lastError } : {}),
     ...(typeof raw.seq === 'number' ? { seq: raw.seq } : {}),
   };
@@ -213,6 +214,12 @@ export class RunnerStore {
   #logger: StoreOptions['logger'];
   #writeChain: Promise<void> = Promise.resolve();
   #loaded = false;
+  /**
+   * A non-ENOENT read failure leaves us without the user's queue. Until the
+   * file can be read again, writing would replace a healthy document with the
+   * empty fallback, so writes are refused instead.
+   */
+  #readFailed = false;
 
   constructor(options: StoreOptions = {}) {
     this.filePath = options.filePath ?? defaultStatePath();
@@ -231,9 +238,15 @@ export class RunnerStore {
     return this.#loaded;
   }
 
+  /** True when the state file exists but could not be read; writes are refused. */
+  get readFailed(): boolean {
+    return this.#readFailed;
+  }
+
   /** Read the state file. A corrupt document is preserved as a `.corrupt-*` sibling. */
   async load(): Promise<LoadOutcome> {
     this.#loaded = true;
+    this.#readFailed = false;
     if (this.memoryOnly) {
       this.#state = emptyState(this.#now(), this.#seed);
       return { state: this.#state, restored: false, recovered: false };
@@ -245,6 +258,7 @@ export class RunnerStore {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         const message = describeError(error);
         this.#logger?.warn(`timewindow-runner: cannot read ${this.filePath}: ${message}`);
+        this.#readFailed = true;
         this.#state = emptyState(this.#now(), this.#seed);
         return { state: this.#state, restored: false, recovered: false, error: message };
       }
@@ -277,6 +291,11 @@ export class RunnerStore {
    * write entirely (used by scheduler passes that change nothing).
    */
   async update(mutator: (state: PersistedState) => boolean | void): Promise<void> {
+    if (this.#readFailed) {
+      throw new Error(
+        `timewindow-runner: state file ${this.filePath} could not be read; refusing to overwrite it`,
+      );
+    }
     const run = this.#writeChain.then(async () => {
       const changed = mutator(this.#state);
       if (changed === false || this.memoryOnly) return;

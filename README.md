@@ -14,7 +14,7 @@ English | [中文](README.zh.md)
 
 1. In the composer tool row, open the clock chip and pick a time window executor (`立即执行` / `Run immediately` stays the default).
 2. Choose the overflow policy for this session: `超窗暂停` (`Pause at window end`) or `超窗继续` (`Finish after window end`).
-3. Submit as usual. Outside the window the chip shows a queue badge and the band above the composer lists the waiting task with its next run time, plus **Run now** and **Cancel**.
+3. Submit as usual. Outside the window the chip shows a queue badge and the band above the composer lists the waiting task with its next run time, plus **Run now** and **Cancel**. **Run now** overrides the window for that task until it settles, then the normal gate applies again.
 4. `Manage time windows…` in the chip opens the executor editor: add, edit, delete, and enable executors, pick a default policy, and set the window times on two snapping scroll wheels (hours and minutes; keyboard arrows, PageUp/PageDown, Home/End work too).
 
 The agent can do the same through the `timewindow` tool (`status`, `list`, `queue`, `run_now`, `cancel`, `set_policy`, and the executor actions).
@@ -27,7 +27,7 @@ The agent can do the same through the `timewindow` tool (`status`, `list`, `queu
 | Messages | `src/shared/messages.ts` | Builds, validates, and replays the exact `UserMessage` the agent loop claimed. |
 | Store | `src/host/store.ts` | One JSON document, serialized writes, temp-file + `rename` publication, corruption quarantine, schema repair on load. |
 | Scheduler | `src/host/scheduler.ts` | Pure queue state machine plus the 15-second tick: selects at most one waiting task per session, in submission order, when its window is open. Restart recovery lives here. |
-| Controller | `src/host/controller.ts` | Executor CRUD, submission, manual run, cancel, policy changes, checkpoint parking, view models for the UI. |
+| Controller | `src/host/controller.ts` | Executor CRUD, submission, manual run, cancel, policy changes, queue view models, and the dispatch-failure budget. |
 | Interceptor | `src/host/interceptor.ts` | The `agent/pre-step` gate, `agent/status` settlement, and `goal/changed` parking. |
 | Transport | `src/host/routes.ts` | One HTTP route (`/timewindow-runner/*`) behind the Connection fence. |
 | Tool | `src/host/tool.ts` | The `timewindow` agent tool, backed by the same controller methods as the UI. |
@@ -75,7 +75,7 @@ The patch row accepts:
 
 - Time windows are wall-clock ranges in an IANA timezone; there are no date ranges, weekday masks, or multiple ranges per executor.
 - A prompt suppressed outside its window is not written to the session log as a `user/message`; it reappears when it actually runs. Its queue entry lives in the band above the composer, which polls the Host every 3 seconds — expect up to that delay before the queued task appears. A dispatch that fails stays visible in that band with its error and a **Retry** action instead of silently disappearing.
-- A paused **chat** task resumes with a short continuation message; the original prompt already ran. Goal tasks resume through the Goal service, so their own round prompts continue unchanged.
+- A paused **chat** task that already reached a model step resumes with a short continuation message. A task parked before its first step replays its original prompt instead, so a prompt is never delivered twice. Goal tasks resume through the Goal service (and are re-armed after a Host restart), so their own round prompts continue unchanged.
 - Under `pause`, the checkpoint runs before the next model step. A single long streaming step finishes before the pause applies.
 - The queue is serial per session: one task runs at a time, the rest wait.
 - The queued banner sits above the shipped todo, Goal, and inbox-queue docks; those panels tuck under the composer card and displace themselves if a plugin is inserted between them.
@@ -84,10 +84,10 @@ The patch row accepts:
 ## Development
 
 ```sh
-node --test tests/     # 70 unit and integration tests
+node --test            # 89 unit and integration tests
 ```
 
-`tests/timewindow.test.ts` covers interval boundaries, overnight windows, exact next-start timestamps, and DST changes. `tests/state-machine.test.ts` covers queueing, dispatch, checkpoint pause, restart recovery, and store durability. `tests/host.test.ts` loads the real plugin against a fake Harness context and exercises interception, scheduling, RPC, and the tool.
+`tests/timewindow.test.ts` covers interval boundaries, overnight windows, exact next-start timestamps, and DST changes. `tests/state-machine.test.ts` covers queueing, dispatch, checkpoint pause, restart recovery, store durability, the dispatch-failure budget, and goal bookkeeping. `tests/host.test.ts` loads the real plugin against a fake Harness context and exercises interception, scheduling, RPC, the tool, goal re-arming, and the manual-run bypass. `tests/client.test.ts` evaluates the browser store in a VM and checks per-session refresh ordering.
 
 `tsconfig.json` is for editors only (`noEmit`, `erasableSyntaxOnly`): the runtime relies on Node's type stripping, so source files stay erasable and no build output is shipped.
 

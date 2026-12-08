@@ -4,12 +4,18 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 
-import { apply } from '../index.js';
+// The package entry is a thin JavaScript re-export of the TypeScript host
+// half; TypeScript cannot infer types through it without a declaration file.
+// @ts-expect-error -- the JS entry has no declaration file
+import { apply, inject } from '../index.js';
+import { RunnerController } from '../src/host/controller.ts';
+import { DEFAULT_ROUTE_PREFIX, registerRoutes } from '../src/host/routes.ts';
+import { RunnerStore } from '../src/host/store.ts';
 
 interface FakeAgent {
   id: string;
@@ -130,19 +136,88 @@ after(async () => {
   await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
+async function invokeRoute(
+  route: { handler: (req: unknown, res: unknown) => unknown },
+  url: string,
+  body?: unknown,
+): Promise<{ status: number; payload: any }> {
+  const request = {
+    method: body === undefined ? 'GET' : 'POST',
+    url,
+    headers: {},
+    async *[Symbol.asyncIterator]() {
+      if (body !== undefined) yield Buffer.from(JSON.stringify(body));
+    },
+  };
+  let status = 200;
+  let text = '';
+  const response = {
+    statusCode: 200,
+    setHeader() {
+      /* headers are irrelevant here */
+    },
+    end(payload?: string) {
+      status = this.statusCode;
+      text = payload ?? '';
+    },
+  };
+  await (route.handler as (req: unknown, res: unknown) => Promise<void>)(request, response);
+  return { status, payload: text ? JSON.parse(text) : undefined };
+}
+
+interface HostClock {
+  now: number;
+  set(iso: string): void;
+}
+
 interface Harness {
   ctx: FakeContext;
   agent: FakeAgent;
   tools: unknown[];
   routes: Array<{ kind: string; path: string; handler: (req: unknown, res: unknown) => unknown }>;
+  clock: HostClock;
   call(op: string, body?: unknown): Promise<{ status: number; payload: any }>;
   close(): Promise<void>;
 }
 
-async function harness(options: { allDayExecutor?: boolean } = {}): Promise<Harness> {
+interface HarnessOptions {
+  allDayExecutor?: boolean;
+  executors?: Array<{
+    name: string;
+    startTime: string;
+    endTime: string;
+    timezone?: string;
+    defaultOverflowPolicy?: 'pause' | 'continue';
+  }>;
+  /** Fixed wall-clock time so window decisions are deterministic. */
+  now?: string;
+  goals?: Record<string, unknown>;
+  /** State document written before the plugin boots. */
+  preload?: (now: number) => unknown;
+  /** Make the state directory read-only after preloading (recovery writes fail). */
+  readOnlyDir?: boolean;
+}
+
+const DEFAULT_TEST_NOW = '2026-12-08T10:00:00+08:00';
+
+async function harness(options: HarnessOptions = {}): Promise<Harness> {
   const agent = fakeAgent('session-1');
   const tools: unknown[] = [];
   const routes: Harness['routes'] = [];
+  const clock: HostClock = {
+    now: Date.parse(options.now ?? DEFAULT_TEST_NOW),
+    set(iso: string) {
+      this.now = Date.parse(iso);
+    },
+  };
+  const filePath = await statePath();
+  const stateDir = path.dirname(filePath);
+  if (options.preload) {
+    await writeFile(filePath, JSON.stringify(options.preload(clock.now)), 'utf8');
+  }
+  if (options.readOnlyDir) {
+    await chmod(stateDir, 0o555);
+  }
   const ctx = fakeContext({
     agents: {
       get: (id: string) => (id === agent.id ? agent : undefined),
@@ -162,46 +237,44 @@ async function harness(options: { allDayExecutor?: boolean } = {}): Promise<Harn
       },
     },
     connection: { requestRejection: () => undefined },
+    ...(options.goals ? { goals: options.goals } : {}),
   });
 
+  const executors =
+    options.executors ??
+    (options.allDayExecutor
+      ? [{ name: '全天档', startTime: '00:00', endTime: '00:00', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause' as const }]
+      : [{ name: '夜间档', startTime: '18:00', endTime: '09:00', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause' as const }]);
+
   const dispose = apply(ctx as never, {
-    statePath: await statePath(),
+    statePath: filePath,
     language: 'zh',
-    ...(options.allDayExecutor
-      ? { executors: [{ name: '全天档', startTime: '00:00', endTime: '00:00', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause' as const }] }
-      : { executors: [{ name: '夜间档', startTime: '18:00', endTime: '09:00', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause' as const }] }),
+    now: () => clock.now,
+    executors,
   }) as unknown as () => void;
   // Let the asynchronous bootstrap (load + recovery + scheduler start) settle.
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await new Promise((resolve) => setTimeout(resolve, 50));
 
   const call = async (op: string, body?: unknown) => {
     const route = routes[0];
-    assert.ok(route, 'route should be registered');
-    const request = {
-      method: body === undefined ? 'GET' : 'POST',
-      url: `/timewindow-runner/${op}`,
-      headers: {},
-      async *[Symbol.asyncIterator]() {
-        if (body !== undefined) yield Buffer.from(JSON.stringify(body));
-      },
-    };
-    let status = 200;
-    let text = '';
-    const response = {
-      statusCode: 200,
-      setHeader() {
-        /* headers are irrelevant here */
-      },
-      end(payload?: string) {
-        status = this.statusCode;
-        text = payload ?? '';
-      },
-    };
-    await (route.handler as (req: unknown, res: unknown) => Promise<void>)(request, response);
-    return { status, payload: text ? JSON.parse(text) : undefined };
+    if (!route) throw new Error('route should be registered');
+    return invokeRoute(route, `/timewindow-runner/${op}`, body);
   };
 
-  return { ctx, agent, tools, routes, call, close: async () => dispose() };
+  return {
+    ctx,
+    agent,
+    tools,
+    routes,
+    clock,
+    call,
+    close: async () => {
+      dispose();
+      if (options.readOnlyDir) {
+        await chmod(stateDir, 0o755).catch(() => undefined);
+      }
+    },
+  };
 }
 
 function userMessage(id: string, text: string): { id: string; role: 'user'; content: unknown[]; source: { kind: string } } {
@@ -237,6 +310,62 @@ describe('host plugin', () => {
     await h.close();
   });
 
+  it('declares the timer service and survives a context where it is unavailable', async () => {
+    assert.ok(inject.includes('timer'), 'the scheduler tick uses Cordis\'s timer service');
+    const agent = fakeAgent('session-1');
+    const ctx = fakeContext({
+      agents: {
+        get: (id: string) => (id === agent.id ? agent : undefined),
+        resume: async () => ({ agent }),
+      },
+    });
+    let intervalReads = 0;
+    Object.defineProperty(ctx, 'interval', {
+      configurable: true,
+      get() {
+        intervalReads += 1;
+        throw new Error('cannot get property "timer" without inject');
+      },
+    });
+    // A missing logger service must not abort plugin load either.
+    Object.defineProperty(ctx, 'logger', {
+      configurable: true,
+      get() {
+        throw new Error('cannot get property "logger" without inject');
+      },
+    });
+
+    const realSetInterval = globalThis.setInterval;
+    const realClearInterval = globalThis.clearInterval;
+    let scheduled = 0;
+    let cleared = 0;
+    globalThis.setInterval = ((_callback: () => void, _ms: number) => {
+      scheduled += 1;
+      return { unref() {} } as unknown as ReturnType<typeof setInterval>;
+    }) as typeof setInterval;
+    globalThis.clearInterval = (() => {
+      cleared += 1;
+    }) as typeof clearInterval;
+    try {
+      const dispose = apply(ctx as never, {
+        statePath: await statePath(),
+        language: 'zh',
+        executors: [
+          { name: '夜间档', startTime: '18:00', endTime: '09:00', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause' },
+        ],
+      }) as unknown as () => void;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.ok(intervalReads >= 1, 'the scheduler probes the timer service');
+      assert.ok(ctx.listeners.get('agent/pre-step')?.length, 'listeners are installed');
+      assert.equal(scheduled, 1, 'the scheduler falls back to the host timer');
+      dispose();
+      assert.equal(cleared, 1, 'dispose clears the fallback timer');
+    } finally {
+      globalThis.setInterval = realSetInterval;
+      globalThis.clearInterval = realClearInterval;
+    }
+  });
+
   it('lets prompts through when the session uses immediate execution', async () => {
     const h = await harness();
     const outcome = (await preStep(h, userMessage('m1', '你好'))) as { delegated: boolean; result: unknown };
@@ -258,7 +387,7 @@ describe('host plugin', () => {
     const [task] = state.value.status.tasks;
     assert.equal(task.title, '整理今天的提交记录');
     assert.equal(task.status, 'QUEUED_WAITING');
-    assert.ok(task.nextRunAt > Date.now());
+    assert.ok(task.nextRunAt > h.clock.now);
     await h.close();
   });
 
@@ -360,5 +489,332 @@ describe('host plugin', () => {
     const finished = (await h.call('tasks', { includeFinished: true })).payload.value;
     assert.equal(finished[0]?.status, 'COMPLETED');
     await h.close();
+  });
+});
+function followupText(message: unknown): string {
+  const content = (message as { content?: Array<{ type?: string; text?: string }> } | null)?.content;
+  return content?.[0]?.text ?? '';
+}
+
+function chatState(now: number): unknown {
+  return {
+    version: 1,
+    activeExecutorIdBySession: {},
+    activePolicyBySession: {},
+    executors: [
+      {
+        id: 'tw-1',
+        name: '全天档',
+        startTime: '00:00',
+        endTime: '00:00',
+        timezone: 'Asia/Shanghai',
+        defaultOverflowPolicy: 'pause',
+        enabled: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    tasks: [
+      {
+        id: 'task-c',
+        sessionId: 'session-1',
+        kind: 'chat',
+        executorId: 'tw-1',
+        overflowPolicy: 'pause',
+        status: 'RUNNING',
+        chatPayload: { prompt: 'recover me' },
+        createdAt: now - 1000,
+        seq: 1,
+      },
+    ],
+    seq: 1,
+  };
+}
+
+function goalState(now: number): unknown {
+  return {
+    version: 1,
+    activeExecutorIdBySession: {},
+    activePolicyBySession: {},
+    executors: [
+      {
+        id: 'tw-1',
+        name: '全天档',
+        startTime: '00:00',
+        endTime: '00:00',
+        timezone: 'Asia/Shanghai',
+        defaultOverflowPolicy: 'pause',
+        enabled: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    tasks: [
+      {
+        id: 'task-g',
+        sessionId: 'session-1',
+        kind: 'goal',
+        executorId: 'tw-1',
+        overflowPolicy: 'pause',
+        status: 'RUNNING',
+        goalPayload: { objective: 'ship the release', goalId: 'g1', currentStep: 0 },
+        createdAt: now - 1000,
+        seq: 1,
+      },
+    ],
+    seq: 1,
+  };
+}
+
+describe('fixed regressions', () => {
+  it('lets a manual "run now" task run outside its window', async () => {
+    const h = await harness();
+    await h.call('select', { sessionId: h.agent.id, executorId: 'tw-1', overflowPolicy: 'pause' });
+    const parked = (await preStep(h, userMessage('m1', '立即执行我'))) as {
+      delegated: boolean;
+      result: { kind: string };
+    };
+    assert.equal(parked.delegated, false);
+    assert.equal(parked.result.kind, 'reject');
+    const queued = (await h.call('tasks')).payload.value[0];
+    assert.equal(queued.status, 'QUEUED_WAITING');
+
+    const dispatched = await h.call('run-now', { taskId: queued.id });
+    assert.equal(dispatched.payload.ok, true, JSON.stringify(dispatched.payload));
+    assert.equal(h.agent.followups.length, 1);
+
+    const first = (await preStep(h, h.agent.followups[0])) as { delegated: boolean };
+    assert.equal(first.delegated, true, 'the gate must admit the manually dispatched prompt');
+    const second = (await preStep(
+      h,
+      { id: 'tool-1', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'tool' } },
+      2,
+    )) as { delegated: boolean };
+    assert.equal(second.delegated, true, 'the manual override lasts for the whole run');
+
+    const running = (await h.call('tasks')).payload.value.find((task: { id: string }) => task.id === queued.id);
+    assert.equal(running?.status, 'RUNNING');
+    h.agent.status = 'idle';
+    await h.ctx.emit('agent/status', { agent: h.agent, status: 'idle' });
+    const finished = (await h.call('tasks', { includeFinished: true })).payload.value.find(
+      (task: { id: string }) => task.id === queued.id,
+    );
+    assert.equal(finished?.status, 'COMPLETED');
+    await h.close();
+  });
+
+  it('replays the prompt when the window closes before the first step', async () => {
+    const h = await harness({
+      now: '2026-12-08T13:00:00+08:00',
+      executors: [
+        { name: '午间档', startTime: '12:00', endTime: '14:00', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause' },
+      ],
+    });
+    await h.call('select', { sessionId: h.agent.id, executorId: 'tw-1', overflowPolicy: 'pause' });
+    const tool = h.tools[0] as {
+      execute(args: unknown, exec: unknown): Promise<{ taskId?: string }>;
+    };
+    const queued = await tool.execute({ action: 'queue', prompt: '原始提示词' }, { agent: h.agent });
+    assert.ok(queued.taskId);
+    assert.equal(h.agent.followups.length, 1);
+    assert.equal(followupText(h.agent.followups[0]), '原始提示词');
+
+    // The window closes before the agent loop reaches its first pre-step.
+    h.clock.set('2026-12-08T15:00:00+08:00');
+    const gated = (await preStep(h, h.agent.followups[0])) as { delegated: boolean };
+    assert.equal(gated.delegated, false);
+    const paused = (await h.call('tasks')).payload.value.find(
+      (task: { id: string }) => task.id === queued.taskId,
+    );
+    assert.equal(paused?.status, 'PAUSED_OUT_OF_WINDOW');
+
+    h.agent.status = 'idle';
+    h.clock.set('2026-12-09T12:00:00+08:00');
+    h.ctx.intervals[0]?.callback();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(h.agent.followups.length, 2);
+    assert.equal(
+      followupText(h.agent.followups[1]),
+      '原始提示词',
+      'a task that never ran replays its prompt instead of a continuation message',
+    );
+    const running = (await h.call('tasks')).payload.value.find(
+      (task: { id: string }) => task.id === queued.taskId,
+    );
+    assert.equal(running?.status, 'RUNNING');
+    await h.close();
+  });
+
+  it('parks a started chat task at the checkpoint and keeps its steering input', async () => {
+    const h = await harness({
+      now: '2026-12-08T13:00:00+08:00',
+      executors: [
+        { name: '午间档', startTime: '12:00', endTime: '14:00', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause' },
+      ],
+    });
+    await h.call('select', { sessionId: h.agent.id, executorId: 'tw-1', overflowPolicy: 'pause' });
+    const tool = h.tools[0] as {
+      execute(args: unknown, exec: unknown): Promise<{ taskId?: string }>;
+    };
+    const queued = await tool.execute({ action: 'queue', prompt: '原始任务' }, { agent: h.agent });
+    assert.ok(queued.taskId);
+    assert.equal(followupText(h.agent.followups[0]), '原始任务');
+
+    // The first model step is admitted: the task has started work.
+    const first = (await preStep(h, h.agent.followups[0])) as { delegated: boolean };
+    assert.equal(first.delegated, true);
+
+    // The window closes, and the user adds a steering message at the next
+    // checkpoint. It is parked for the resume instead of being dropped.
+    h.clock.set('2026-12-08T15:00:00+08:00');
+    const steering = userMessage('steer-1', '补充要求');
+    const gated = (await preStep(h, steering, 2)) as { delegated: boolean };
+    assert.equal(gated.delegated, false);
+    const paused = (await h.call('tasks')).payload.value.find(
+      (task: { id: string }) => task.id === queued.taskId,
+    );
+    assert.equal(paused?.status, 'PAUSED_OUT_OF_WINDOW');
+
+    h.agent.status = 'idle';
+    h.clock.set('2026-12-09T12:00:00+08:00');
+    h.ctx.intervals[0]?.callback();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(h.agent.followups.length, 3, 'replay, continuation, then the held steering');
+    assert.match(followupText(h.agent.followups[1]), /上一个时间窗口/);
+    assert.equal(followupText(h.agent.followups[2]), '补充要求');
+    await h.close();
+  });
+
+  it('re-arms an active but disarmed Goal after a restart', async () => {
+    const calls = { resume: 0 };
+    const view = {
+      id: 'g1',
+      revision: 4,
+      objective: 'ship the release',
+      phase: 'active',
+      maxGoalRounds: 10,
+      roundsStarted: 1,
+      activation: 'disarmed',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const h = await harness({
+      allDayExecutor: true,
+      goals: {
+        get: () => view,
+        create: () => {
+          throw new Error('create must not be called for an existing Goal');
+        },
+        resume: () => {
+          calls.resume += 1;
+          return { ...view, activation: 'armed' };
+        },
+        pause: () => ({ ...view, phase: 'paused' }),
+      },
+      preload: (at) => goalState(at),
+    });
+    assert.equal(calls.resume, 1, 'a disarmed active Goal must be resumed');
+    assert.equal(h.agent.followups.length, 0, 're-arming must not add a competing prompt');
+    const tasks = (await h.call('tasks')).payload.value;
+    assert.equal(tasks[0]?.status, 'RUNNING');
+    await h.close();
+  });
+
+  it('starts the scheduler even when the recovery write fails', async (t: { skip(reason?: string): void }) => {
+    if (typeof process.getuid === 'function' && process.getuid() === 0) {
+      t.skip('permission checks do not apply to root');
+      return;
+    }
+    const h = await harness({
+      allDayExecutor: true,
+      readOnlyDir: true,
+      preload: (at) => chatState(at),
+    });
+    assert.equal(h.ctx.intervals.length, 1, 'the scheduler must still start');
+    assert.ok(
+      h.ctx.logger.warnings.some((line) => line.includes('startup failed')),
+      h.ctx.logger.warnings.join('\n'),
+    );
+    await h.close();
+  });
+
+  it('cancels a Goal task when its Goal is cleared', async () => {
+    const view = {
+      id: 'g1',
+      revision: 4,
+      objective: 'ship the release',
+      phase: 'active',
+      maxGoalRounds: 10,
+      roundsStarted: 1,
+      activation: 'armed',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const h = await harness({
+      allDayExecutor: true,
+      goals: {
+        get: () => view,
+        create: () => {
+          throw new Error('create must not be called');
+        },
+        resume: () => view,
+        pause: () => ({ ...view, phase: 'paused' }),
+      },
+      preload: (at) => goalState(at),
+    });
+    assert.equal(h.agent.followups.length, 1, 'the running Goal task was dispatched');
+    await h.ctx.emit('goal/changed', {
+      agent: h.agent,
+      change: { operation: 'clear', cleared: { id: 'g1', revision: 5 }, clearedAt: 1 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const finished = (await h.call('tasks', { includeFinished: true })).payload.value;
+    assert.equal(finished[0]?.status, 'CANCELLED');
+    await h.close();
+  });
+});
+
+describe('route registration', () => {
+  it('normalizes a trailing slash in the route prefix', async () => {
+    const store = new RunnerStore({ memoryOnly: true, now: () => Date.parse(DEFAULT_TEST_NOW) });
+    await store.load();
+    const controller = new RunnerController({ store, now: () => Date.parse(DEFAULT_TEST_NOW) });
+    const routes: Array<{ path: string; handler: (req: unknown, res: unknown) => unknown }> = [];
+    const dispose = registerRoutes({
+      controller,
+      webServer: {
+        register(route: { kind: string; path: string; handler: (req: unknown, res: unknown) => unknown }) {
+          routes.push(route);
+          return () => undefined;
+        },
+      } as never,
+      connection: { requestRejection: () => undefined },
+      basePath: '/timewindow-runner/',
+    });
+    assert.equal(routes[0]?.path, '/timewindow-runner');
+    const response = await invokeRoute(routes[0]!, '/timewindow-runner/tasks');
+    assert.equal(response.status, 200);
+    assert.equal(response.payload?.ok, true);
+    assert.deepEqual(response.payload?.value, []);
+    dispose();
+  });
+
+  it('rejects requests when the connection fence is missing', async () => {
+    const store = new RunnerStore({ memoryOnly: true, now: () => Date.parse(DEFAULT_TEST_NOW) });
+    await store.load();
+    const controller = new RunnerController({ store, now: () => Date.parse(DEFAULT_TEST_NOW) });
+    const routes: Array<{ path: string; handler: (req: unknown, res: unknown) => unknown }> = [];
+    const dispose = registerRoutes({
+      controller,
+      webServer: {
+        register(route: { kind: string; path: string; handler: (req: unknown, res: unknown) => unknown }) {
+          routes.push(route);
+          return () => undefined;
+        },
+      } as never,
+    });
+    const response = await invokeRoute(routes[0]!, `${DEFAULT_ROUTE_PREFIX}/state`);
+    assert.equal(response.status, 403);
+    dispose();
   });
 });

@@ -43,9 +43,18 @@ export interface GoalViewLike {
   readonly revision: number;
   readonly objective: string;
   readonly phase: string;
+  /** Process-local continuation authority (`armed`/`disarmed`). */
+  readonly activation?: string;
   readonly maxGoalRounds: number;
   readonly roundsStarted?: number;
   readonly blockedReason?: { code: string; message: string };
+}
+
+/** One `goal/changed` payload; a clear tombstone has no `goal`. */
+export interface GoalChangedLike {
+  readonly operation?: string;
+  readonly goal?: GoalViewLike;
+  readonly cleared?: { id?: string; revision?: number };
 }
 
 export interface GoalsServiceLike {
@@ -103,7 +112,14 @@ export function installInterceptor(deps: InterceptorDeps): () => void {
   const { ctx, controller } = deps;
   const now = deps.now ?? (() => Date.now());
   const language = deps.language;
-  const logger = deps.logger ?? ctx.logger;
+  let contextLogger: LoggerLike | undefined;
+  try {
+    contextLogger = ctx.logger as LoggerLike | undefined;
+  } catch {
+    // An uninjected logger service must not abort listener installation.
+    contextLogger = undefined;
+  }
+  const logger = deps.logger ?? contextLogger;
   const disposers: Array<() => void> = [];
 
   const goals = (): GoalsServiceLike | undefined => {
@@ -123,6 +139,21 @@ export function installInterceptor(deps: InterceptorDeps): () => void {
     const executor = controller.executor(selection.executorId);
     if (!executor || !executor.enabled) return undefined;
     return executor;
+  }
+
+  /** The executor a running task was dispatched under, if it still exists. */
+  function runningExecutor(task: QueuedTask): TimeWindowExecutor | undefined {
+    const executor = controller.executor(task.executorId);
+    return executor && executor.enabled ? executor : undefined;
+  }
+
+  /** Remember that the task actually reached a model step. */
+  async function markStarted(taskId: string): Promise<void> {
+    try {
+      await controller.markTaskStarted(taskId);
+    } catch (error) {
+      logger?.warn('timewindow-runner: could not record task progress', error);
+    }
   }
 
   function windowOpen(executor: TimeWindowExecutor, policy: OverflowPolicy): boolean {
@@ -170,15 +201,29 @@ export function installInterceptor(deps: InterceptorDeps): () => void {
 
     const running = controller.runningTask(sessionId);
     const selection = selectionFor(sessionId);
-    const executor = gatingExecutor(selection);
+    // A running task is judged by the executor and policy it was dispatched
+    // under: the session selection may have moved on since then.
+    const executor = running ? runningExecutor(running) : gatingExecutor(selection);
     if (!executor) return { action: 'pass' };
 
-    const open = windowOpen(executor, selection.overflowPolicy);
+    const policy = running ? running.overflowPolicy : selection.overflowPolicy;
+    const open = windowOpen(executor, policy);
 
     if (running) {
       // A continue-policy task is never gated, even after the window closes.
-      if (running.overflowPolicy === 'continue') return { action: 'pass' };
-      if (open) return { action: 'pass' };
+      if (running.overflowPolicy === 'continue') {
+        await markStarted(running.id);
+        return { action: 'pass' };
+      }
+      // A manual "run now" overrides the window until the task settles.
+      if (running.windowBypass === true) {
+        await markStarted(running.id);
+        return { action: 'pass' };
+      }
+      if (open) {
+        await markStarted(running.id);
+        return { action: 'pass' };
+      }
 
       if (running.kind === 'goal') {
         if (!pauseGoal(agent, running.goalPayload?.goalId)) return { action: 'pass' };
@@ -186,9 +231,13 @@ export function installInterceptor(deps: InterceptorDeps): () => void {
         return { action: 'reject', reason: 'goal-checkpoint' };
       }
 
-      // Chat task: park it and keep any steering input for the resume.
-      const held = messages.filter((message) => messageText(message).length > 0);
-      if (held.length > 0) await controller.holdMessages(running.id, held);
+      // Chat task: park it. Only a task that already reached a model step has
+      // steering worth keeping; a task parked before its first step replays
+      // its original prompt instead, so holding it would deliver it twice.
+      if (running.startedWork === true) {
+        const held = messages.filter((message) => messageText(message).length > 0);
+        if (held.length > 0) await controller.holdMessages(running.id, held);
+      }
       await controller.pauseTask(running.id, closeReason(executor));
       return { action: 'reject', reason: 'chat-checkpoint' };
     }
@@ -259,15 +308,21 @@ export function installInterceptor(deps: InterceptorDeps): () => void {
   );
 
   disposers.push(
-    ctx.on('goal/changed', (payload: { agent?: AgentLike; change?: { operation?: string; goal?: GoalViewLike } }) => {
+    ctx.on('goal/changed', (payload: { agent?: AgentLike; change?: GoalChangedLike }) => {
       const agent = payload?.agent;
       const change = payload?.change;
       if (!agent || !change) return;
       const phase = change.goal?.phase;
       void (async () => {
+        if (change.operation === 'clear') {
+          // A clear tombstone has no `goal`, so the phase branches cannot see
+          // it; the task that owned the goal must be cancelled explicitly.
+          await controller.onGoalCleared(agent.id, change.cleared?.id);
+          return;
+        }
         if (phase === 'complete' || phase === 'blocked' || phase === 'paused') {
           const reason = change.goal?.blockedReason?.message;
-          await controller.onGoalPhase(agent.id, phase, reason);
+          await controller.onGoalPhase(agent.id, phase, reason, change.goal?.id);
           return;
         }
         if (change.operation !== 'create' || phase !== 'active') return;

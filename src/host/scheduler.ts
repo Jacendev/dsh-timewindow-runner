@@ -12,6 +12,9 @@ import { canDispatchNow, getNextWindowStart, windowBounds } from '../shared/time
 
 export const DEFAULT_TICK_INTERVAL_MS = 15_000;
 
+/** Dispatch failures a task may accumulate before it is marked failed. */
+export const MAX_DISPATCH_FAILURES = 3;
+
 /** Tasks that may be started by a tick. */
 export function isWaitingTask(task: QueuedTask): boolean {
   return task.status === 'QUEUED_WAITING' || task.status === 'PAUSED_OUT_OF_WINDOW';
@@ -122,11 +125,13 @@ export function nextDispatchAt(
  * ------------------------------------------------------------------ */
 
 export function markDispatched(task: QueuedTask, now: number): QueuedTask {
-  task.dispatchMode = task.pausedAt !== undefined ? 'resume' : 'initial';
+  // Work that already reached a model step resumes; work parked before its
+  // first step replays the original prompt. `startedWork` survives restarts,
+  // so recovery never duplicates a prompt that already ran.
+  task.dispatchMode = task.startedWork === true ? 'resume' : 'initial';
   task.status = 'RUNNING';
   task.startedAt = task.startedAt ?? now;
   task.windowOpenedAt = now;
-  task.attempts = (task.attempts ?? 0) + 1;
   delete task.pausedAt;
   delete task.lastError;
   return task;
@@ -135,6 +140,8 @@ export function markDispatched(task: QueuedTask, now: number): QueuedTask {
 export function markPaused(task: QueuedTask, now: number): QueuedTask {
   task.status = 'PAUSED_OUT_OF_WINDOW';
   task.pausedAt = now;
+  // A manual "run now" exemption ends when the task settles or parks again.
+  delete task.windowBypass;
   return task;
 }
 
@@ -142,6 +149,7 @@ export function markCompleted(task: QueuedTask, now: number): QueuedTask {
   task.status = 'COMPLETED';
   task.completedAt = now;
   delete task.lastError;
+  delete task.windowBypass;
   return task;
 }
 
@@ -149,12 +157,14 @@ export function markFailed(task: QueuedTask, now: number, message: string): Queu
   task.status = 'FAILED';
   task.completedAt = now;
   task.lastError = message;
+  delete task.windowBypass;
   return task;
 }
 
 export function markCancelled(task: QueuedTask, now: number): QueuedTask {
   task.status = 'CANCELLED';
   task.completedAt = now;
+  delete task.windowBypass;
   return task;
 }
 
@@ -166,6 +176,7 @@ export function requeue(task: QueuedTask, now: number, reason?: string): QueuedT
   delete task.pausedAt;
   delete task.completedAt;
   delete task.dispatchMode;
+  delete task.windowBypass;
   if (reason) task.lastError = reason;
   return task;
 }
@@ -328,7 +339,8 @@ export class Scheduler {
           await this.#deps.update((state) => {
             const live = state.tasks.find((entry) => entry.id === task.id);
             if (!live || live.status !== 'RUNNING') return false;
-            if ((live.attempts ?? 0) >= 3) {
+            live.attempts = (live.attempts ?? 0) + 1;
+            if (live.attempts >= MAX_DISPATCH_FAILURES) {
               markFailed(live, this.#now(), message);
             } else {
               markPaused(live, this.#now());
@@ -336,6 +348,19 @@ export class Scheduler {
             }
             return true;
           });
+          continue;
+        }
+        // A successful dispatch clears the consecutive-failure budget; a
+        // bookkeeping failure must not turn into a dispatch failure.
+        try {
+          await this.#deps.update((state) => {
+            const live = state.tasks.find((entry) => entry.id === task.id);
+            if (!live || live.attempts === undefined || live.attempts === 0) return false;
+            live.attempts = 0;
+            return true;
+          });
+        } catch (error) {
+          this.#deps.logger?.warn('timewindow-runner: could not clear the dispatch-failure budget', error);
         }
       }
       this.#lastTickAt = now;
