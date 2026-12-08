@@ -1,0 +1,835 @@
+/**
+ * Business logic for the time-window runner: executor CRUD, task submission,
+ * manual dispatch, cancellation, policy changes, checkpoint pauses, and the
+ * view models the Web UI renders.
+ *
+ * Nothing here touches Harness APIs directly: dispatching a task is an injected
+ * hook, which keeps the whole controller unit testable.
+ */
+
+import type {
+  ExecutorInput,
+  ExecutorView,
+  OverflowPolicy,
+  PersistedState,
+  QueuedTask,
+  RunnerStatusView,
+  SessionSelection,
+  SubmitTaskInput,
+  TaskStatus,
+  TaskView,
+  TimeWindowExecutor,
+} from '../shared/types.ts';
+import { IMMEDIATE_EXECUTOR_ID } from '../shared/types.ts';
+import {
+  canDispatchNow,
+  describeWindow,
+  executorPhase,
+  isValidTimeOfDay,
+  isValidTimezone,
+  windowBounds,
+  isWithinWindow,
+  minutesOfDay,
+  getNextWindowStart,
+} from '../shared/timewindow.ts';
+import {
+  MANUAL_RUNNABLE,
+  countByStatus,
+  isWaitingTask,
+  markCancelled,
+  markCompleted,
+  markDispatched,
+  markFailed,
+  markPaused,
+  nextDispatchAt,
+  requeue,
+  sortTasks,
+} from './scheduler.ts';
+import type { RunnerStore } from './store.ts';
+import { DEFAULT_TIMEZONE, describeError } from './store.ts';
+
+export interface ControllerHooks {
+  /** Hand a chat prompt to its session. Throwing pauses or fails the task. */
+  dispatchChat?(task: QueuedTask): Promise<void>;
+  /** Create or resume the Goal that a goal task carries. */
+  dispatchGoal?(task: QueuedTask): Promise<void>;
+  /** True while the session has an admitted turn or a running agent. */
+  isSessionBusy?(sessionId: string): boolean;
+  /** Optional user-visible notice, e.g. a chat row saying "queued until 18:00". */
+  notify?(sessionId: string, notice: { title: string; body: string; taskId: string }): void;
+}
+
+export interface ControllerOptions {
+  store: RunnerStore;
+  hooks?: ControllerHooks;
+  now?: () => number;
+  language?: 'zh' | 'en';
+  logger?: { warn(message: string, error?: unknown): void; info?(message: string): void };
+  /** Keep at most this many finished tasks in the state file. */
+  historyLimit?: number;
+}
+
+export interface TaskFilter {
+  sessionId?: string;
+  statuses?: readonly TaskStatus[];
+  /** Include COMPLETED/FAILED/CANCELLED rows. */
+  includeFinished?: boolean;
+}
+
+export class ValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ValidationError';
+  }
+}
+
+const FINISHED: readonly TaskStatus[] = ['COMPLETED', 'FAILED', 'CANCELLED'];
+
+/** Keep the delivery order of the queue stable and the file small. */
+function taskTitle(task: QueuedTask): string {
+  const raw = task.kind === 'goal' ? task.goalPayload?.objective ?? '' : task.chatPayload?.prompt ?? '';
+  const line = raw.split(/\r?\n/).map((entry) => entry.trim()).find((entry) => entry.length > 0) ?? '';
+  const collapsed = line.replace(/\s+/g, ' ');
+  return collapsed.length > 90 ? `${collapsed.slice(0, 87)}…` : collapsed || (task.kind === 'goal' ? '(goal)' : '(prompt)');
+}
+
+function promptText(task: QueuedTask): string {
+  return task.kind === 'goal' ? task.goalPayload?.objective ?? '' : task.chatPayload?.prompt ?? '';
+}
+
+export class RunnerController {
+  readonly #store: RunnerStore;
+  #hooks: ControllerHooks;
+  #now: () => number;
+  #language: 'zh' | 'en';
+  #logger: ControllerOptions['logger'];
+  #historyLimit: number;
+
+  constructor(options: ControllerOptions) {
+    this.#store = options.store;
+    this.#hooks = options.hooks ?? {};
+    this.#now = options.now ?? (() => Date.now());
+    this.#language = options.language ?? 'zh';
+    this.#logger = options.logger;
+    this.#historyLimit = options.historyLimit ?? 200;
+  }
+
+  /** Replace hooks after construction (the Host wires them once agents exist). */
+  setHooks(hooks: ControllerHooks): void {
+    this.#hooks = { ...this.#hooks, ...hooks };
+  }
+
+  get state(): PersistedState {
+    return this.#store.state;
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Executors                                                        *
+   * ---------------------------------------------------------------- */
+
+  executor(id: string): TimeWindowExecutor | undefined {
+    return this.#store.state.executors.find((executor) => executor.id === id);
+  }
+
+  executorViews(now: number = this.#now()): ExecutorView[] {
+    const tasks = this.#store.state.tasks;
+    return this.#store.state.executors.map((executor) => {
+      const phase = executorPhase(now, executor);
+      const pendingCount = tasks.filter(
+        (task) => task.executorId === executor.id && isWaitingTask(task),
+      ).length;
+      return {
+        ...executor,
+        open: phase?.open ?? false,
+        nextOpenAt: phase?.nextOpenAt ?? null,
+        closesAt: phase?.closesAt ?? null,
+        pendingCount,
+        scheduleLabel: describeWindow(executor, this.#language),
+      };
+    });
+  }
+
+  validateExecutor(input: ExecutorInput): void {
+    if (!input || typeof input !== 'object') throw new ValidationError('执行器数据缺失');
+    if (typeof input.name !== 'string' || input.name.trim().length === 0) {
+      throw new ValidationError('名称不能为空');
+    }
+    if (input.name.trim().length > 60) throw new ValidationError('名称不能超过 60 个字符');
+    if (!isValidTimeOfDay(input.startTime)) throw new ValidationError(`开始时间无效：${input.startTime}`);
+    if (!isValidTimeOfDay(input.endTime)) throw new ValidationError(`结束时间无效：${input.endTime}`);
+    if (typeof input.timezone !== 'string' || !isValidTimezone(input.timezone)) {
+      throw new ValidationError(`时区无效：${input.timezone}`);
+    }
+    if (input.defaultOverflowPolicy !== 'pause' && input.defaultOverflowPolicy !== 'continue') {
+      throw new ValidationError('超窗策略必须是 pause 或 continue');
+    }
+  }
+
+  async createExecutor(input: ExecutorInput): Promise<TimeWindowExecutor> {
+    this.validateExecutor(input);
+    const now = this.#now();
+    const created: TimeWindowExecutor = {
+      id: input.id?.trim() || `tw-${Math.random().toString(36).slice(2, 10)}`,
+      name: input.name.trim(),
+      startTime: input.startTime,
+      endTime: input.endTime,
+      timezone: input.timezone || DEFAULT_TIMEZONE,
+      defaultOverflowPolicy: input.defaultOverflowPolicy,
+      enabled: input.enabled !== false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.#store.update((state) => {
+      if (state.executors.some((executor) => executor.id === created.id)) {
+        created.id = `tw-${Math.random().toString(36).slice(2, 10)}`;
+      }
+      state.executors.push(created);
+    });
+    return created;
+  }
+
+  async updateExecutor(input: ExecutorInput & { id: string }): Promise<TimeWindowExecutor> {
+    this.validateExecutor(input);
+    let updated: TimeWindowExecutor | undefined;
+    await this.#store.update((state) => {
+      const executor = state.executors.find((entry) => entry.id === input.id);
+      if (!executor) return false;
+      executor.name = input.name.trim();
+      executor.startTime = input.startTime;
+      executor.endTime = input.endTime;
+      executor.timezone = input.timezone || DEFAULT_TIMEZONE;
+      executor.defaultOverflowPolicy = input.defaultOverflowPolicy;
+      executor.enabled = input.enabled !== false;
+      executor.updatedAt = this.#now();
+      updated = { ...executor };
+      return true;
+    });
+    if (!updated) throw new ValidationError('执行器不存在');
+    return updated;
+  }
+
+  async setExecutorEnabled(id: string, enabled: boolean): Promise<TimeWindowExecutor> {
+    let updated: TimeWindowExecutor | undefined;
+    await this.#store.update((state) => {
+      const executor = state.executors.find((entry) => entry.id === id);
+      if (!executor) return false;
+      executor.enabled = enabled;
+      executor.updatedAt = this.#now();
+      updated = { ...executor };
+      return true;
+    });
+    if (!updated) throw new ValidationError('执行器不存在');
+    return updated;
+  }
+
+  /**
+   * Remove an executor and cancel the tasks that referenced it. Tasks that are
+   * already running keep their record so history stays readable.
+   */
+  async deleteExecutor(id: string): Promise<{ cancelled: number }> {
+    let cancelled = 0;
+    const now = this.#now();
+    await this.#store.update((state) => {
+      const index = state.executors.findIndex((entry) => entry.id === id);
+      if (index === -1) throw new ValidationError('执行器不存在');
+      state.executors.splice(index, 1);
+      for (const task of state.tasks) {
+        if (task.executorId !== id) continue;
+        if (isWaitingTask(task)) {
+          markCancelled(task, now);
+          task.lastError = '执行器已删除';
+          cancelled += 1;
+        }
+      }
+      for (const [sessionId, executorId] of Object.entries(state.activeExecutorIdBySession)) {
+        if (executorId === id) delete state.activeExecutorIdBySession[sessionId];
+      }
+      return true;
+    });
+    return { cancelled };
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Per-session selection                                            *
+   * ---------------------------------------------------------------- */
+
+  getSessionSelection(sessionId: string): SessionSelection {
+    const state = this.#store.state;
+    const executors = state.executors;
+    const requested = state.activeExecutorIdBySession[sessionId];
+    const executor = requested ? executors.find((entry) => entry.id === requested) : undefined;
+    const fallbackPolicy: OverflowPolicy = (executor?.defaultOverflowPolicy ?? 'pause') as OverflowPolicy;
+    const policy = state.activePolicyBySession[sessionId] ?? fallbackPolicy;
+
+    if (!executor || !executor.enabled) {
+      return {
+        sessionId,
+        executorId: IMMEDIATE_EXECUTOR_ID,
+        overflowPolicy: policy,
+        open: true,
+        nextOpenAt: null,
+      };
+    }
+    const phase = executorPhase(this.#now(), executor);
+    return {
+      sessionId,
+      executorId: executor.id,
+      overflowPolicy: policy,
+      open: phase?.open ?? true,
+      nextOpenAt: phase?.nextOpenAt ?? null,
+    };
+  }
+
+  async setSessionSelection(
+    sessionId: string,
+    executorId: string,
+    overflowPolicy?: OverflowPolicy,
+  ): Promise<SessionSelection> {
+    if (executorId !== IMMEDIATE_EXECUTOR_ID && !this.executor(executorId)) {
+      throw new ValidationError('执行器不存在');
+    }
+    if (overflowPolicy !== undefined && overflowPolicy !== 'pause' && overflowPolicy !== 'continue') {
+      throw new ValidationError('超窗策略必须是 pause 或 continue');
+    }
+    await this.#store.update((state) => {
+      if (executorId === IMMEDIATE_EXECUTOR_ID) delete state.activeExecutorIdBySession[sessionId];
+      else state.activeExecutorIdBySession[sessionId] = executorId;
+      const executor = state.executors.find((entry) => entry.id === executorId);
+      const policy = overflowPolicy ?? executor?.defaultOverflowPolicy;
+      if (policy) state.activePolicyBySession[sessionId] = policy;
+    });
+    return this.getSessionSelection(sessionId);
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Tasks                                                            *
+   * ---------------------------------------------------------------- */
+
+  taskViews(filter: TaskFilter = {}, now: number = this.#now()): TaskView[] {
+    const byId = new Map(this.#store.state.executors.map((executor) => [executor.id, executor]));
+    const includeFinished = filter.includeFinished === true;
+    return sortTasks(
+      this.#store.state.tasks.filter((task) => {
+        if (filter.sessionId && task.sessionId !== filter.sessionId) return false;
+        if (filter.statuses && !filter.statuses.includes(task.status)) return false;
+        if (!includeFinished && FINISHED.includes(task.status)) return false;
+        return true;
+      }),
+    ).map((task) => {
+      const executor = byId.get(task.executorId);
+      const waiting = isWaitingTask(task);
+      const nextRunAt = waiting && executor ? this.#nextRunFor(task, executor, now) : null;
+      return {
+        id: task.id,
+        sessionId: task.sessionId,
+        kind: task.kind,
+        status: task.status,
+        executorId: task.executorId,
+        executorName: executor?.name ?? task.executorId,
+        overflowPolicy: task.overflowPolicy,
+        title: taskTitle(task),
+        prompt: promptText(task),
+        createdAt: task.createdAt,
+        ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
+        ...(task.pausedAt !== undefined ? { pausedAt: task.pausedAt } : {}),
+        ...(task.completedAt !== undefined ? { completedAt: task.completedAt } : {}),
+        ...(task.lastError !== undefined ? { lastError: task.lastError } : {}),
+        nextRunAt,
+        ...(task.kind === 'goal' && task.goalPayload
+          ? {
+              goal: {
+                objective: task.goalPayload.objective,
+                ...(task.goalPayload.maxSteps !== undefined ? { maxSteps: task.goalPayload.maxSteps } : {}),
+                ...(task.goalPayload.currentStep !== undefined ? { currentStep: task.goalPayload.currentStep } : {}),
+              },
+            }
+          : {}),
+      };
+    });
+  }
+
+  #nextRunFor(task: QueuedTask, executor: TimeWindowExecutor, now: number): number | null {
+    if (!executor.enabled) return null;
+    const bounds = windowBounds(executor);
+    if (!bounds) return null;
+    if (isWithinWindow(minutesOfDay(now, executor.timezone), bounds.startMin, bounds.endMin)) return now;
+    return getNextWindowStart(now, bounds.startMin, bounds.endMin, executor.timezone);
+  }
+
+  findTask(id: string): QueuedTask | undefined {
+    return this.#store.state.tasks.find((task) => task.id === id);
+  }
+
+  /** True when this session already owns a dispatched task. */
+  #sessionHasRunningTask(sessionId: string): boolean {
+    return this.#store.state.tasks.some(
+      (task) => task.sessionId === sessionId && task.status === 'RUNNING',
+    );
+  }
+
+  /**
+   * Queue a task (or start it right away when its window is open).
+   * Returns null for the built-in `immediate` executor: the caller should let
+   * the prompt through untouched.
+   */
+  async submitTask(input: SubmitTaskInput): Promise<QueuedTask | null> {
+    if (!input || typeof input !== 'object') throw new ValidationError('任务数据缺失');
+    if (!input.sessionId) throw new ValidationError('缺少会话 ID');
+    if (input.executorId === IMMEDIATE_EXECUTOR_ID) return null;
+
+    const executor = this.executor(input.executorId);
+    if (!executor) throw new ValidationError('执行器不存在');
+    if (!executor.enabled) throw new ValidationError('执行器已禁用');
+
+    const prompt = input.kind === 'goal' ? input.goalObjective ?? '' : input.prompt ?? '';
+    if (typeof prompt !== 'string' || prompt.trim().length === 0) {
+      throw new ValidationError(input.kind === 'goal' ? '目标不能为空' : '提示词不能为空');
+    }
+    const policy: OverflowPolicy =
+      input.overflowPolicy === 'pause' || input.overflowPolicy === 'continue'
+        ? input.overflowPolicy
+        : executor.defaultOverflowPolicy;
+
+    const now = this.#now();
+    // The queue is serial per session: an open window is not enough when this
+    // session already has a running task or an admitted turn.
+    const open =
+      canDispatchNow(now, executor, { policy }) &&
+      !this.#sessionHasRunningTask(input.sessionId) &&
+      !this.#hooks.isSessionBusy?.(input.sessionId);
+    let created: QueuedTask | undefined;
+
+    await this.#store.update((state) => {
+      state.seq += 1;
+      const task: QueuedTask = {
+        id: `task-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        sessionId: input.sessionId,
+        kind: input.kind === 'goal' ? 'goal' : 'chat',
+        executorId: executor.id,
+        overflowPolicy: policy,
+        status: open ? 'RUNNING' : 'QUEUED_WAITING',
+        createdAt: now,
+        seq: state.seq,
+        ...(input.kind === 'chat' && input.message && typeof (input.message as { id?: unknown }).id === 'string'
+          ? { messageId: (input.message as { id: string }).id }
+          : {}),
+        ...(input.kind === 'goal'
+          ? {
+              goalPayload: {
+                objective: prompt,
+                ...(typeof input.maxSteps === 'number' ? { maxSteps: input.maxSteps } : {}),
+                currentStep: 0,
+              },
+            }
+          : { chatPayload: { prompt, ...(input.message !== undefined ? { message: input.message } : {}) } }),
+      };
+      if (open) markDispatched(task, now);
+      state.tasks.push(task);
+      this.#prune(state);
+      created = task;
+    });
+
+    if (!created) throw new ValidationError('任务入队失败');
+    if (created.status === 'RUNNING') {
+      await this.#dispatch(created);
+    } else {
+      this.#hooks.notify?.(created.sessionId, {
+        title: this.#language === 'zh' ? '任务已排入时间窗口' : 'Task queued for a time window',
+        body:
+          this.#language === 'zh'
+            ? `将在 ${executor.name} 窗口（${describeWindow(executor, 'zh')}）开启后自动执行。`
+            : `Runs when the “${executor.name}” window (${describeWindow(executor, 'en')}) opens.`,
+        taskId: created.id,
+      });
+    }
+    return created;
+  }
+
+  /** Manual "run now": dispatch regardless of the window. */
+  async runNow(id: string): Promise<QueuedTask> {
+    const task = this.findTask(id);
+    if (!task) throw new ValidationError('任务不存在');
+    if (task.status === 'RUNNING') throw new ValidationError('任务正在执行中');
+    if (task.status === 'COMPLETED') throw new ValidationError('任务已完成');
+
+    // Someone else may be running in this session; the queue is serial per session.
+    if (this.#sessionHasRunningTask(task.sessionId) || this.#hooks.isSessionBusy?.(task.sessionId)) {
+      throw new ValidationError('该会话正在执行其他任务，请稍后再试');
+    }
+
+    const now = this.#now();
+    let claimed: QueuedTask | undefined;
+    await this.#store.update((state) => {
+      const live = state.tasks.find((entry) => entry.id === id);
+      if (!live) return false;
+      requeue(live, now);
+      live.priority = 1;
+      markDispatched(live, now);
+      claimed = { ...live };
+      return true;
+    });
+    if (!claimed) throw new ValidationError('任务不存在');
+    await this.#dispatch(claimed);
+    return claimed;
+  }
+
+  async cancelTask(id: string): Promise<QueuedTask> {
+    const now = this.#now();
+    let cancelled: QueuedTask | undefined;
+    await this.#store.update((state) => {
+      const task = state.tasks.find((entry) => entry.id === id);
+      if (!task) return false;
+      if (task.status === 'COMPLETED' || task.status === 'CANCELLED') return false;
+      markCancelled(task, now);
+      cancelled = { ...task };
+      return true;
+    });
+    if (!cancelled) throw new ValidationError('任务不存在或已结束');
+    // Running work is interrupted by the Host hook, not here.
+    return cancelled;
+  }
+
+  async setTaskPolicy(id: string, policy: OverflowPolicy): Promise<QueuedTask> {
+    if (policy !== 'pause' && policy !== 'continue') throw new ValidationError('超窗策略必须是 pause 或 continue');
+    let updated: QueuedTask | undefined;
+    await this.#store.update((state) => {
+      const task = state.tasks.find((entry) => entry.id === id);
+      if (!task) return false;
+      if (FINISHED.includes(task.status)) return false;
+      task.overflowPolicy = policy;
+      updated = { ...task };
+      return true;
+    });
+    if (!updated) throw new ValidationError('任务不存在或已结束');
+    return updated;
+  }
+
+  async clearFinished(): Promise<number> {
+    const before = this.#store.state.tasks.length;
+    await this.#store.update((state) => {
+      state.tasks = state.tasks.filter((task) => !FINISHED.includes(task.status));
+      return true;
+    });
+    return before - this.#store.state.tasks.length;
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Checkpoints and dispatch                                         *
+   * ---------------------------------------------------------------- */
+
+  /**
+   * Safe checkpoint (§4.3.2). Called before a new model step or before the next
+   * Goal round starts, never while a stream is open.
+   *
+   * Returns `'pause'` when the caller must stop auto-advancing; the task is
+   * parked and the scheduler resumes it at the next window opening.
+   */
+  checkpoint(sessionId: string): { action: 'continue' | 'pause'; task?: QueuedTask; nextOpenAt?: number } {
+    const running = this.#store.state.tasks.find(
+      (task) => task.sessionId === sessionId && task.status === 'RUNNING',
+    );
+    if (!running) return { action: 'continue' };
+    if (running.overflowPolicy === 'continue') return { action: 'continue' };
+
+    const executor = this.executor(running.executorId);
+    if (!executor) return { action: 'continue' };
+    const now = this.#now();
+    if (canDispatchNow(now, executor, { policy: 'pause' })) return { action: 'continue' };
+
+    const bounds = windowBounds(executor);
+    const nextOpenAt = bounds
+      ? getNextWindowStart(now, bounds.startMin, bounds.endMin, executor.timezone)
+      : undefined;
+    void this.#parkForCheckpoint(running.id, now, nextOpenAt);
+    return { action: 'pause', task: running, ...(nextOpenAt !== undefined ? { nextOpenAt } : {}) };
+  }
+
+  #parkForCheckpoint(id: string, now: number, nextOpenAt: number | undefined): Promise<void> {
+    return this.#store
+      .update((state) => {
+        const live = state.tasks.find((entry) => entry.id === id);
+        if (!live || live.status !== 'RUNNING') return false;
+        markPaused(live, now);
+        live.lastError =
+          this.#language === 'zh'
+            ? `超出时间窗口，已暂停${nextOpenAt ? `，将于 ${new Date(nextOpenAt).toLocaleString()} 恢复` : ''}`
+            : `Paused after leaving the window${nextOpenAt ? `, resumes ${new Date(nextOpenAt).toLocaleString()}` : ''}`;
+        return true;
+      })
+      .catch((error: unknown) => {
+        this.#logger?.warn('timewindow-runner: failed to park task at a checkpoint', error);
+      });
+  }
+
+  /** Called by the Host when a session finishes a turn: mark the task done. */
+  async markTaskResult(sessionId: string, outcome: 'completed' | 'failed', message?: string): Promise<void> {
+    const now = this.#now();
+    await this.#store.update((state) => {
+      const running = state.tasks.find(
+        (task) => task.sessionId === sessionId && task.status === 'RUNNING',
+      );
+      if (!running) return false;
+      if (outcome === 'completed') markCompleted(running, now);
+      else markFailed(running, now, message ?? '执行异常终止');
+      return true;
+    });
+  }
+
+  /** Dispatch one task and record the outcome. */
+  async #dispatch(task: QueuedTask): Promise<void> {
+    try {
+      if (task.kind === 'goal') {
+        if (!this.#hooks.dispatchGoal) throw new Error('Goal 派发未就绪');
+        await this.#hooks.dispatchGoal(task);
+      } else {
+        if (!this.#hooks.dispatchChat) throw new Error('对话派发未就绪');
+        await this.#hooks.dispatchChat(task);
+      }
+    } catch (error) {
+      const message = describeError(error);
+      this.#logger?.warn(`timewindow-runner: dispatch of ${task.id} failed`, error);
+      await this.#store.update((state) => {
+        const live = state.tasks.find((entry) => entry.id === task.id);
+        if (!live || live.status !== 'RUNNING') return false;
+        if ((live.attempts ?? 0) >= 3) markFailed(live, this.#now(), message);
+        else {
+          markPaused(live, this.#now());
+          live.lastError = message;
+        }
+        return true;
+      });
+    }
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Interception and lifecycle hooks                                 *
+   * ---------------------------------------------------------------- */
+
+  /** The task this session is currently executing, if any. */
+  runningTask(sessionId: string): QueuedTask | undefined {
+    return this.#store.state.tasks.find(
+      (task) => task.sessionId === sessionId && task.status === 'RUNNING',
+    );
+  }
+
+  /**
+   * A prompt was submitted outside its window: record it without spending a
+   * model request. Returns the queued task.
+   */
+  async enqueueChatTask(input: {
+    sessionId: string;
+    executorId: string;
+    overflowPolicy: OverflowPolicy;
+    message: unknown;
+    prompt: string;
+  }): Promise<QueuedTask> {
+    const task = await this.submitTask({
+      sessionId: input.sessionId,
+      kind: 'chat',
+      executorId: input.executorId,
+      overflowPolicy: input.overflowPolicy,
+      prompt: input.prompt,
+      message: input.message,
+    });
+    if (!task) throw new ValidationError('执行器已放行该任务');
+    return task;
+  }
+
+  /**
+   * A Goal was armed outside its window (created by the user or by the goal
+   * tool): record it and park it until the window opens.
+   */
+  async enqueueGoalTask(input: {
+    sessionId: string;
+    executorId: string;
+    overflowPolicy: OverflowPolicy;
+    objective: string;
+    maxRounds?: number;
+    goalId?: string;
+  }): Promise<QueuedTask | null> {
+    const existing = this.#store.state.tasks.find(
+      (task) =>
+        task.sessionId === input.sessionId &&
+        task.kind === 'goal' &&
+        (task.status === 'QUEUED_WAITING' || task.status === 'PAUSED_OUT_OF_WINDOW' || task.status === 'RUNNING'),
+    );
+    if (existing) {
+      if (input.goalId) {
+        await this.#store.update((state) => {
+          const live = state.tasks.find((task) => task.id === existing.id);
+          if (!live || !live.goalPayload || live.goalPayload.goalId === input.goalId) return false;
+          live.goalPayload.goalId = input.goalId;
+          return true;
+        });
+      }
+      return this.findTask(existing.id);
+    }
+    return this.submitTask({
+      sessionId: input.sessionId,
+      kind: 'goal',
+      executorId: input.executorId,
+      overflowPolicy: input.overflowPolicy,
+      prompt: '',
+      goalObjective: input.objective,
+      ...(input.maxRounds !== undefined ? { maxSteps: input.maxRounds } : {}),
+    });
+  }
+
+  /** Keep steering input that a pause caught between steps, for the resume. */
+  async holdMessages(taskId: string, messages: unknown[]): Promise<void> {
+    if (messages.length === 0) return;
+    await this.#store.update((state) => {
+      const task = state.tasks.find((entry) => entry.id === taskId);
+      if (!task || task.kind !== 'chat' || !task.chatPayload) return false;
+      const metadata = task.chatPayload.metadata ?? {};
+      const existing = Array.isArray(metadata.heldMessages) ? (metadata.heldMessages as unknown[]) : [];
+      task.chatPayload.metadata = { ...metadata, heldMessages: [...existing, ...messages] };
+      return true;
+    });
+  }
+
+  /** Steering input parked with a paused task, consumed by the resume dispatch. */
+  async takeHeldMessages(taskId: string): Promise<unknown[]> {
+    let held: unknown[] = [];
+    await this.#store.update((state) => {
+      const task = state.tasks.find((entry) => entry.id === taskId);
+      if (!task || task.kind !== 'chat' || !task.chatPayload) return false;
+      const metadata = task.chatPayload.metadata ?? {};
+      if (!Array.isArray(metadata.heldMessages) || metadata.heldMessages.length === 0) return false;
+      held = metadata.heldMessages as unknown[];
+      task.chatPayload.metadata = { ...metadata, heldMessages: [] };
+      return true;
+    });
+    return held;
+  }
+
+  /** Park one running task at a checkpoint and record why. */
+  async pauseTask(id: string, reason?: string): Promise<QueuedTask | undefined> {
+    const now = this.#now();
+    let paused: QueuedTask | undefined;
+    await this.#store.update((state) => {
+      const task = state.tasks.find((entry) => entry.id === id);
+      if (!task || task.status !== 'RUNNING') return false;
+      markPaused(task, now);
+      if (reason) task.lastError = reason;
+      paused = { ...task };
+      return true;
+    });
+    return paused;
+  }
+
+  /** The agent went idle: the work a chat task dispatched has settled. */
+  async onAgentIdle(sessionId: string): Promise<void> {
+    const now = this.#now();
+    await this.#store.update((state) => {
+      const task = state.tasks.find(
+        (entry) => entry.sessionId === sessionId && entry.status === 'RUNNING' && entry.kind === 'chat',
+      );
+      if (!task) return false;
+      markCompleted(task, now);
+      return true;
+    });
+  }
+
+  /** Reflect a Goal phase change onto the task that owns it. */
+  async onGoalPhase(sessionId: string, phase: string, reason?: string): Promise<void> {
+    const now = this.#now();
+    await this.#store.update((state) => {
+      const task = state.tasks.find(
+        (entry) => entry.sessionId === sessionId && entry.kind === 'goal' && entry.status === 'RUNNING',
+      );
+      if (!task) return false;
+      if (phase === 'complete') {
+        markCompleted(task, now);
+        return true;
+      }
+      if (phase === 'blocked') {
+        markFailed(task, now, reason ?? 'Goal 被阻塞');
+        return true;
+      }
+      if (phase === 'paused') {
+        markPaused(task, now);
+        task.lastError = reason ?? 'Goal 已暂停';
+        return true;
+      }
+      return false;
+    });
+  }
+
+  /** Record the Goal id back onto the task after it is created. */
+  async attachGoalId(taskId: string, goalId: string, maxRounds?: number): Promise<void> {
+    await this.#store.update((state) => {
+      const task = state.tasks.find((entry) => entry.id === taskId);
+      if (!task || task.kind !== 'goal' || !task.goalPayload) return false;
+      task.goalPayload.goalId = goalId;
+      if (maxRounds !== undefined) task.goalPayload.maxSteps = maxRounds;
+      return true;
+    });
+  }
+
+  /** Next opening for one executor, or null when it never opens again. */
+  nextOpenFor(executorId: string, now: number = this.#now()): number | null {
+    const executor = this.executor(executorId);
+    if (!executor || !executor.enabled) return null;
+    const bounds = windowBounds(executor);
+    if (!bounds) return null;
+    if (isWithinWindow(minutesOfDay(now, executor.timezone), bounds.startMin, bounds.endMin)) return now;
+    return getNextWindowStart(now, bounds.startMin, bounds.endMin, executor.timezone);
+  }
+
+  /** Human label such as "夜间错峰档 · 每日 18:00-09:00". */
+  executorLabel(executorId: string): string {
+    const executor = this.executor(executorId);
+    return executor ? `${executor.name} · ${describeWindow(executor, this.#language)}` : executorId;
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Status                                                           *
+   * ---------------------------------------------------------------- */
+
+  status(now: number = this.#now()): RunnerStatusView {
+    // Failures must stay visible: a task that failed to dispatch is not the
+    // same thing as a task that is simply waiting for its window.
+    const failed = this.taskViews({ statuses: ['FAILED'], includeFinished: true }, now);
+    return {
+      now,
+      executors: this.executorViews(now),
+      tasks: this.taskViews({ includeFinished: false }, now),
+      counts: countByStatus(this.#store.state.tasks),
+      defaultExecutorId: this.#defaultExecutorId(),
+      ready: this.#store.loaded,
+      nextRunAt: nextDispatchAt(this.#store.state.tasks, this.#store.state.executors, now),
+      recentFailures: failed.slice(-3).reverse(),
+    };
+  }
+
+  #defaultExecutorId(): string {
+    const firstEnabled = this.#store.state.executors.find((executor) => executor.enabled);
+    return firstEnabled?.id ?? IMMEDIATE_EXECUTOR_ID;
+  }
+
+  /** Expand a cancelled/failed task back into the queue. */
+  async retryTask(id: string): Promise<QueuedTask> {
+    const now = this.#now();
+    let retried: QueuedTask | undefined;
+    await this.#store.update((state) => {
+      const task = state.tasks.find((entry) => entry.id === id);
+      if (!task) return false;
+      if (!MANUAL_RUNNABLE.includes(task.status)) return false;
+      requeue(task, now);
+      delete task.priority;
+      retried = { ...task };
+      return true;
+    });
+    if (!retried) throw new ValidationError('任务不存在或不可重试');
+    return retried;
+  }
+
+  #prune(state: PersistedState): void {
+    const finished = state.tasks.filter((task) => FINISHED.includes(task.status));
+    const excess = finished.length - this.#historyLimit;
+    if (excess <= 0) return;
+    const drop = new Set(finished.slice(0, excess).map((task) => task.id));
+    state.tasks = state.tasks.filter((task) => !drop.has(task.id));
+  }
+}

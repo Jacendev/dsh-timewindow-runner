@@ -1,0 +1,1 @@
+![A queued task waits at a clock until the highlighted window opens, then runs in the chat](preview.svg)

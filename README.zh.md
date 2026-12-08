@@ -1,0 +1,71 @@
+# dsh-timewindow-runner
+
+DeepSeek Harness（`dsh`）插件：让普通对话任务与 Goal 任务**只在自定义时间窗口内**执行——夜间错峰、午间、非高峰期——窗口外提交零 token 消耗。
+
+[English](README.md) | 中文
+
+- **执行器**：内置 `immediate`（立即执行，完全透传），可添加任意数量的窗口，例如 `12:00-14:00`、`18:00-09:00`（跨午夜）、`00:00-00:00`（全天）。
+- **超窗策略（按任务生效）**：`pause` 在离开窗口后的**安全检查点**暂停，并在下一个窗口自动恢复；`continue` 一旦开始就跑到结束。
+- **零消耗排队**：窗口外提交的提示词不会发给模型，而是落盘排队、显示在输入框上方，窗口开启时按原样回放。
+- **Goal 任务**：窗口外创建的 Goal 会被挂起，避免在错误的时间消耗轮次，进窗后自动恢复推进。
+- **持久化**：`$DSH_HOME/timewindow-runner.json`，原子写入，崩溃或重启后可恢复。
+
+## 使用
+
+1. 在输入框工具栏点击时钟按钮，选择时间窗口执行器（默认仍是 `立即执行`）。
+2. 选择本次会话的超窗策略：`超窗暂停` 或 `超窗继续`。
+3. 照常提交。窗口外提交时，时钟按钮显示队列角标，输入框上方列出等待中的任务、预计执行时间，以及「立即执行 / 取消」。
+4. 下拉里的「管理时间窗口…」可以新增、编辑、删除、启停执行器，设置默认超窗策略；开始/结束时间用两个带吸附的滚轮（小时/分钟）选择，也支持方向键、PageUp/PageDown、Home/End。
+
+模型也可以通过 `timewindow` 工具完成同样的操作（`status`、`list`、`queue`、`run_now`、`cancel`、`set_policy` 以及执行器增删改）。
+
+## 实现要点
+
+- **拦截点**：`agent/pre-step`（waterfall）。窗口关闭时该监听器捕获被 claim 的消息、写入队列，并返回 `{ kind: 'reject' }`：这一轮以 `blocked` 结束，**不产生任何模型请求**。`pre-step` 只在两次 step 之间运行，因此暂停永远不会截断正在流式输出的回复。
+- **恢复**：窗口开启后，scheduler 对对话任务调用 `agent.followup()` 回放原始消息；对 Goal 任务则通过 `ctx.goals` 创建或恢复 Goal。
+- **存储**：单文件 JSON + 串行写锁 + 临时文件 `rename` 原子替换；损坏文件会被移到一边并重建默认配置。
+- **通信**：第三方 bundle 没有生成的 Remote 命名空间，因此 Web 端通过一个受 Connection 校验的 HTTP 路由（`/timewindow-runner/*`）与 Host 通信。
+
+## 安装
+
+```
+插件 → 添加插件 → ~/GitHub/dsh-timewindow-runner
+```
+
+或使用插件管理器：`plugin_manager install_bundle ~/GitHub/dsh-timewindow-runner`。
+
+## 配置
+
+```yaml
+- insert:
+    - id: dsh-timewindow-runner
+      name: '@local/dsh-timewindow-runner'
+      config:
+        tickMs: 15000            # 调度轮询间隔
+        language: zh             # Host 侧文案
+        resumeRunningTasks: true # 重启后是否重放被打断的任务
+        historyLimit: 200        # 保留的已完成任务记录数
+        statePath: ~/.dsh/timewindow-runner.json
+```
+
+## 限制
+
+- 时间窗口是某个 IANA 时区内的墙钟区间，不支持按日期、星期、多个区间组合。
+- 窗口外被抑制的提示词不会写入会话日志的 `user/message`，它会在真正执行时出现在对话里；排队信息显示在输入框上方的队列条中，客户端每 3 秒轮询一次 Host，因此排队结果最多会有约 3 秒延迟。派发失败会留在队列条里并给出错误与「重试」，不会静默消失。
+- 暂停后的**对话任务**会用一条简短的「继续」消息恢复（原提示词已经执行过）；Goal 任务通过 Goal 服务恢复。
+- `pause` 的检查点发生在下一次模型推理之前；单次超长流式输出会先跑完再暂停。
+- 同一会话内队列串行执行：同一时间只跑一个任务。
+- 队列条位于内置 todo、Goal、收件箱队列条之上：这些面板通过负边距贴合输入卡片，插在它们之间会破坏贴边效果。
+- Goal 的轮次上限来自 Goal 自身，而非执行器。
+
+## 开发
+
+```sh
+node --test tests/     # 70 个单元与集成测试
+```
+
+- `tests/timewindow.test.ts`：区间边界、跨午夜、下次开启时间戳、夏令时。
+- `tests/state-machine.test.ts`：入队、触发、超窗暂停、重启恢复、存储可靠性。
+- `tests/host.test.ts`：用模拟的 Harness context 加载真实插件，覆盖拦截、调度、RPC 与工具。
+
+源码使用可擦除的 TypeScript（Node 类型擦除直接运行），Web 端是纯浏览器模块，无需构建。

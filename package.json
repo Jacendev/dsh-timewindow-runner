@@ -1,0 +1,43 @@
+{
+  "name": "@local/dsh-timewindow-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Time-window executor: queue chat and Goal tasks until a configured time window opens.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./src/web/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "files": [
+    "index.js",
+    "src/**/*.ts",
+    "src/web/client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "README.zh.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "license": "MIT"
+}

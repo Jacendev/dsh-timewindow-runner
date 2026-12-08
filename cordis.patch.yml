@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-timewindow-runner
+      name: '@local/dsh-timewindow-runner'
+      config: {}
