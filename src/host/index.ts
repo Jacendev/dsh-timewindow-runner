@@ -35,6 +35,7 @@ interface ServicesLike extends HostContextLike {
     resume(options: { resumeSessionId: string }): Promise<{ agent: AgentLike }>;
   };
   interval?(callback: () => void, delay: number): () => void;
+  timeout?(callback: () => void, delay: number): () => void;
   effect?(factory: () => unknown, label?: string): unknown;
 }
 
@@ -51,6 +52,8 @@ export interface TimeWindowRunnerConfig {
   resumeRunningTasks?: boolean;
   /** Bound on finished tasks kept in the state file. */
   historyLimit?: number;
+  /** Per-dispatch timeout in ms; defaults to 30 seconds. Values <= 0 disable the timeout. */
+  dispatchTimeoutMs?: number;
   /** Injectable clock (tests); defaults to `Date.now`. */
   now?: () => number;
 }
@@ -103,6 +106,7 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): (
     language,
     logger,
     ...(config.historyLimit !== undefined ? { historyLimit: config.historyLimit } : {}),
+    ...(config.dispatchTimeoutMs !== undefined ? { dispatchTimeoutMs: config.dispatchTimeoutMs } : {}),
     hooks: {
       dispatchChat: (task) => dispatchChat(task),
       dispatchGoal: (task) => dispatchGoal(task),
@@ -120,6 +124,7 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): (
     isSessionBusy: (sessionId) => isSessionBusy(sessionId),
     now,
     ...(config.tickMs !== undefined ? { intervalMs: config.tickMs } : {}),
+    ...(config.dispatchTimeoutMs !== undefined ? { dispatchTimeoutMs: config.dispatchTimeoutMs } : {}),
     setInterval: (callback, ms) => {
       // `ctx.interval` belongs to Cordis's `timer` service. Reading it without
       // that service injected throws a fatal "cannot get property" error, so
@@ -136,6 +141,22 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): (
     clearInterval: (handle) => {
       if (typeof handle === 'function') (handle as () => void)();
       else globalThis.clearInterval(handle as ReturnType<typeof setInterval>);
+    },
+    setTimeout: (callback, ms) => {
+      // Same defensive probe as the interval above, for the one-shot
+      // boundary timer; fall back to the host timer when unavailable.
+      try {
+        const timeout = ctx.timeout;
+        if (typeof timeout === 'function') return timeout(callback, ms);
+      } catch {
+        // Timer service unavailable; the global timer below still fires once
+        // and its handle is cleared by scheduler.stop().
+      }
+      return globalThis.setTimeout(callback, ms);
+    },
+    clearTimeout: (handle) => {
+      if (typeof handle === 'function') (handle as () => void)();
+      else globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>);
     },
     logger,
   });
@@ -385,14 +406,27 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): (
         canStartScheduler = false;
         return;
       }
-      const recovery = recoverAfterRestart(store.state, now(), {
-        requeueRunning: config.resumeRunningTasks !== false,
+      // Apply recovery inside the mutator: `update` may reload the document
+      // from disk first (cross-process safety), which would discard recovery
+      // mutations applied to the pre-update in-memory state.
+      let recovered = 0;
+      let paused = 0;
+      let failed = 0;
+      await store.update((state) => {
+        const recovery = recoverAfterRestart(state, now(), {
+          requeueRunning: config.resumeRunningTasks !== false,
+        });
+        recovered = recovery.requeued.length;
+        paused = recovery.paused.length;
+        failed = recovery.failed.length;
+        // Any handled RUNNING row changed status; persist even when all of
+        // them were failed (`resumeRunningTasks: false` reports none queued).
+        return recovered > 0 || paused > 0 || failed > 0;
       });
-      if (recovery.requeued.length > 0 || recovery.paused.length > 0) {
+      if (recovered > 0 || paused > 0 || failed > 0) {
         logger.info?.(
-          `timewindow-runner: recovered ${recovery.requeued.length} interrupted task(s), paused ${recovery.paused.length}`,
+          `timewindow-runner: recovered ${recovered} interrupted task(s), paused ${paused}, failed ${failed}`,
         );
-        await store.update(() => true);
       }
     } catch (error: unknown) {
       logger.warn(`timewindow-runner: startup failed: ${describeError(error)}`);
@@ -404,14 +438,22 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): (
 
   return () => {
     disposed = true;
-    scheduler.stop();
-    for (const dispose of disposers.splice(0).reverse()) {
+    // Timers stop synchronously inside stop(); awaiting the in-flight tick
+    // keeps its final writes ahead of the flush below.
+    void (async () => {
       try {
-        dispose();
+        await scheduler.stop();
       } catch {
         // Teardown is best effort.
       }
-    }
-    void store.flush();
+      for (const dispose of disposers.splice(0).reverse()) {
+        try {
+          dispose();
+        } catch {
+          // Teardown is best effort.
+        }
+      }
+      await store.flush().catch(() => undefined);
+    })();
   };
 }

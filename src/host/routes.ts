@@ -52,6 +52,27 @@ export const DEFAULT_ROUTE_PREFIX = '/timewindow-runner';
 
 const MAX_BODY_BYTES = 128 * 1024;
 
+/** Operations that mutate state; these require POST (GET stays read-only). */
+const MUTATING_OPS: ReadonlySet<string> = new Set([
+  'select',
+  'create-executor',
+  'update-executor',
+  'delete-executor',
+  'toggle-executor',
+  'run-now',
+  'cancel',
+  'retry',
+  'set-policy',
+  'clear-finished',
+]);
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('请求体过大');
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
 function sendJson(res: ServerResponseLike, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
   res.statusCode = status;
@@ -66,12 +87,16 @@ async function readJson(req: ServerRequestLike): Promise<unknown> {
   for await (const chunk of req) {
     const buffer = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBufferLike);
     size += buffer.byteLength;
-    if (size > MAX_BODY_BYTES) throw new Error('请求体过大');
+    if (size > MAX_BODY_BYTES) throw new PayloadTooLargeError();
     chunks.push(buffer);
   }
   if (size === 0) return {};
   const text = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
-  return JSON.parse(text) as unknown;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new ValidationError('请求体不是合法 JSON');
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -165,7 +190,8 @@ export function registerRoutes(deps: RoutesDeps): () => void {
       case 'toggle-executor': {
         const id = readString(body, 'id');
         if (!id) throw new ValidationError('缺少执行器 ID');
-        return controller.setExecutorEnabled(id, body.enabled !== false);
+        if (typeof body.enabled !== 'boolean') throw new ValidationError('enabled 必须是布尔值');
+        return controller.setExecutorEnabled(id, body.enabled);
       }
       case 'run-now': {
         const id = readString(body, 'taskId');
@@ -217,13 +243,20 @@ export function registerRoutes(deps: RoutesDeps): () => void {
       return;
     }
     const op = parsed.pathname.slice(basePath.length + 1).replace(/\/+$/, '') || 'state';
+    if (MUTATING_OPS.has(op) && method !== 'POST') {
+      res.statusCode = 405;
+      res.setHeader('allow', 'POST');
+      res.end();
+      return;
+    }
     try {
       const body = method === 'POST' ? await readJson(req) : {};
       const value = await dispatchOperation(op, body, parsed.searchParams);
       sendJson(res, 200, { ok: true, value });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      const status = error instanceof ValidationError ? 400 : 500;
+      const status =
+        error instanceof PayloadTooLargeError ? 413 : error instanceof ValidationError || error instanceof SyntaxError ? 400 : 500;
       if (status === 500) logger?.warn(`timewindow-runner: ${op} failed`, error);
       sendJson(res, status, { ok: false, error: message });
     }
@@ -236,16 +269,4 @@ export function registerRoutes(deps: RoutesDeps): () => void {
     path: basePath,
     handler: handler as never,
   });
-}
-
-/** Localized banner text shared with the client dictionary. */
-export function nextRunLabel(nextRunAt: number | null, language: 'zh' | 'en' = 'zh'): string {
-  if (nextRunAt === null) return language === 'zh' ? '不会自动执行' : 'will not run automatically';
-  const time = new Date(nextRunAt).toLocaleString(language === 'zh' ? 'zh-CN' : 'en-US', {
-    hour: '2-digit',
-    minute: '2-digit',
-    month: '2-digit',
-    day: '2-digit',
-  });
-  return language === 'zh' ? `${time} 自动执行` : `runs ${time}`;
 }

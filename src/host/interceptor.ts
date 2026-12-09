@@ -193,6 +193,10 @@ export function installInterceptor(deps: InterceptorDeps): () => void {
    * captured into the queue or parked on the task.
    */
   async function gate(payload: PreStepPayloadLike): Promise<GateVerdict> {
+    // Startup window: the seed state is not the loaded queue yet. Let the step
+    // through untouched rather than gating against placeholder executors
+    // (mutations themselves queue behind the load inside the store).
+    if (!controller.isReady()) return { action: 'pass' };
     const agent = payload.agent;
     if (!agent || typeof agent.id !== 'string') return { action: 'pass' };
     const sessionId = agent.id;
@@ -309,6 +313,7 @@ export function installInterceptor(deps: InterceptorDeps): () => void {
 
   disposers.push(
     ctx.on('goal/changed', (payload: { agent?: AgentLike; change?: GoalChangedLike }) => {
+      if (!controller.isReady()) return;
       const agent = payload?.agent;
       const change = payload?.change;
       if (!agent || !change) return;
@@ -358,9 +363,4 @@ export function installInterceptor(deps: InterceptorDeps): () => void {
       }
     }
   };
-}
-
-/** True when this task is waiting for its window rather than executing. */
-export function isWaitingTaskStatus(task: QueuedTask | undefined): boolean {
-  return task?.status === 'QUEUED_WAITING' || task?.status === 'PAUSED_OUT_OF_WINDOW';
 }

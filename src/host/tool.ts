@@ -89,7 +89,8 @@ export function createTimeWindowTool(controller: RunnerController, language: 'zh
 
       switch (action) {
         case 'status': {
-          const status = controller.status();
+          if (!sessionId) throw new Error('status requires a session');
+          const status = controller.status(sessionId);
           const lines = [
             `queued=${status.counts.queued} paused=${status.counts.paused} running=${status.counts.running}`,
             ...status.executors.map((executor) => `${executor.open ? 'OPEN ' : 'closed'} ${executorSummary(executor)}`),
@@ -109,7 +110,8 @@ export function createTimeWindowTool(controller: RunnerController, language: 'zh
           };
         }
         case 'list': {
-          const tasks = controller.taskViews({ includeFinished: false });
+          if (!sessionId) throw new Error('list requires a session');
+          const tasks = controller.taskViews({ sessionId, includeFinished: false });
           return {
             summary:
               tasks.length === 0
@@ -178,16 +180,16 @@ export function createTimeWindowTool(controller: RunnerController, language: 'zh
           };
         }
         case 'run_now': {
-          const task = await controller.runNow(requireTaskId(args));
+          const task = await controller.runNow(requireOwnTaskId(args, sessionId));
           return { summary: `Dispatched ${task.id}; it is now ${task.status}.`, taskId: task.id, status: task.status };
         }
         case 'cancel': {
-          const task = await controller.cancelTask(requireTaskId(args));
+          const task = await controller.cancelTask(requireOwnTaskId(args, sessionId));
           return { summary: `Cancelled ${task.id}.`, taskId: task.id, status: task.status };
         }
         case 'set_policy': {
           if (!policy) throw new Error('set_policy requires policy=pause|continue');
-          const task = await controller.setTaskPolicy(requireTaskId(args), policy as OverflowPolicy);
+          const task = await controller.setTaskPolicy(requireOwnTaskId(args, sessionId), policy as OverflowPolicy);
           return { summary: `${task.id} now uses policy ${task.overflowPolicy}.`, taskId: task.id, policy: task.overflowPolicy };
         }
         case 'create_executor': {
@@ -226,6 +228,19 @@ export function createTimeWindowTool(controller: RunnerController, language: 'zh
   function requireTaskId(args: Record<string, unknown>): string {
     const id = typeof args.task_id === 'string' ? args.task_id : '';
     if (!id) throw new Error(`${String(args.action)} requires task_id`);
+    return id;
+  }
+
+  /**
+   * Task actions are session-scoped: a prompt-injected or confused agent must
+   * not cancel, run, or re-policy another session's queued work. Existence in
+   * a foreign session is reported the same as "unknown".
+   */
+  function requireOwnTaskId(args: Record<string, unknown>, sessionId: string | undefined): string {
+    const id = requireTaskId(args);
+    if (!sessionId) throw new Error(`${String(args.action)} requires a session`);
+    const task = controller.findTask(id);
+    if (!task || task.sessionId !== sessionId) throw new Error(`unknown task ${id} for this session`);
     return id;
   }
 

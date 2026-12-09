@@ -57,7 +57,6 @@ export interface GoalTaskPayload {
   goalId?: string;
   objective: string;
   maxSteps?: number;
-  currentStep?: number;
   metadata?: Record<string, unknown>;
 }
 
@@ -97,8 +96,8 @@ export interface QueuedTask {
   startedWork?: boolean;
   /**
    * Set by a manual "run now": the window gate lets this task run until it
-   * settles, even though its window is closed. Never persisted across a
-   * Host restart (the manual intent is stale by then).
+   * settles, even though its window is closed. Cleared when the task settles
+   * or parks, and by restart recovery (the manual intent is stale by then).
    */
   windowBypass?: boolean;
   /** Jump-the-queue marker for work recovered after a Host restart. */
@@ -156,7 +155,7 @@ export interface TaskView {
   /** When the scheduler will next dispatch this task, if it is waiting. */
   nextRunAt: number | null;
   /** Goal details, when the task carries a Goal. */
-  goal?: { objective: string; maxSteps?: number; currentStep?: number };
+  goal?: { objective: string; maxSteps?: number };
 }
 
 export interface RunnerStatusView {

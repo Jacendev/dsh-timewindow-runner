@@ -8,3 +8,6 @@ Thumbs.db
 
 # Design document kept beside the code while implementing; not part of the repo.
 SPEC.md
+
+# Local tooling scratch space
+.commandcode/

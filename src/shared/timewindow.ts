@@ -111,7 +111,9 @@ export function zonedParts(now: number | Date, timeZone: string): ZonedParts {
     year: read('year'),
     month: read('month'),
     day: read('day'),
-    hour: read('hour'),
+    // Some ICU builds report midnight as hour 24 even with h23; normalize so
+    // downstream minute-of-day math stays within 0..1439.
+    hour: read('hour') % 24,
     minute: read('minute'),
     second: read('second'),
   };
@@ -210,14 +212,10 @@ export function getNextWindowStart(
   if (isWithinWindow(nowMin, startMin, endMin)) return nowMs;
 
   const today = zonedParts(nowMs, timeZone);
-  let dayOffset = 0;
-  if (startMin < endMin) {
-    // Same-day window: closed either before the start (today) or after the end (tomorrow).
-    dayOffset = nowMin < startMin ? 0 : 1;
-  } else {
-    // Overnight window: closed inside `[endMin, startMin)`.
-    dayOffset = nowMin >= startMin ? 1 : 0;
-  }
+  // Same-day window: closed either before the start (today) or after the end
+  // (tomorrow). Overnight window: closed inside `[endMin, startMin)`, so the
+  // next opening is always today's start.
+  const dayOffset = startMin < endMin ? (nowMin < startMin ? 0 : 1) : 0;
   return candidateStart(today, dayOffset, startMin, timeZone);
 }
 
@@ -326,19 +324,3 @@ export function describeWindow(executor: Pick<TimeWindowExecutor, 'startTime' | 
   return `${prefix}${span} · ${executor.timezone}`;
 }
 
-/** Milliseconds until `target`, never negative. */
-export function millisecondsUntil(now: number, target: number | null): number | null {
-  if (target === null) return null;
-  return Math.max(0, target - now);
-}
-
-/** Compact duration such as `1天 03:08` or `42:00`, used by the UI. */
-export function formatDuration(ms: number): string {
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  const days = Math.floor(totalSeconds / 86400);
-  const hours = Math.floor((totalSeconds % 86400) / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const clock = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
-  return days > 0 ? `${days}d ${clock}` : clock;
-}

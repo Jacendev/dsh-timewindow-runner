@@ -27,6 +27,7 @@ window.__ModuleLoader__.load({
     const NS = 'timewindow-runner';
     const ROUTE = 'timewindow-runner';
     const POLL_MS = 3000;
+    const FETCH_TIMEOUT_MS = 10000;
     const IMMEDIATE = 'immediate';
 
     /* ---------------------------------------------------------------- *
@@ -205,9 +206,22 @@ window.__ModuleLoader__.load({
         emit();
       };
 
+      async function fetchWithTimeout(url, init) {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timerId =
+          controller && typeof setTimeout === 'function'
+            ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+            : null;
+        try {
+          return await fetch(url, controller ? { ...init, signal: controller.signal } : init);
+        } finally {
+          if (timerId !== null && typeof clearTimeout === 'function') clearTimeout(timerId);
+        }
+      }
+
       async function fetchState(sessionId) {
         const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
-        const response = await fetch(`${ROUTE}/state${query}`, { headers: { accept: 'application/json' } });
+        const response = await fetchWithTimeout(`${ROUTE}/state${query}`, { headers: { accept: 'application/json' } });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const payload = await response.json();
         if (!payload || payload.ok !== true) throw new Error(payload && payload.error ? payload.error : 'state failed');
@@ -244,7 +258,7 @@ window.__ModuleLoader__.load({
       async function call(op, body) {
         patch({ busyOp: op, actionError: null });
         try {
-          const response = await fetch(`${ROUTE}/${op}`, {
+          const response = await fetchWithTimeout(`${ROUTE}/${op}`, {
             method: 'POST',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
             body: JSON.stringify(body ?? {}),
@@ -277,6 +291,7 @@ window.__ModuleLoader__.load({
       function ensurePolling() {
         if (timer !== null) return;
         timer = setInterval(() => {
+          if (document.visibilityState === 'hidden') return;
           void refresh();
         }, POLL_MS);
         window.addEventListener('focus', refreshOnFocus);
@@ -313,7 +328,10 @@ window.__ModuleLoader__.load({
           }
           return () => {
             const next = (sessions.get(sessionId) ?? 1) - 1;
-            if (next <= 0) sessions.delete(sessionId);
+            if (next <= 0) {
+              sessions.delete(sessionId);
+              appliedSeq.delete(sessionId);
+            }
             else sessions.set(sessionId, next);
             if (snapshot.sessionId === sessionId && !sessions.has(sessionId)) {
               const fallback = [...sessions.keys()][0] ?? null;

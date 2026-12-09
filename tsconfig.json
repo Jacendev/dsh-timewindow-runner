@@ -15,7 +15,7 @@
     "exactOptionalPropertyTypes": false,
     "skipLibCheck": true,
     "jsx": "react-jsx",
-    "types": []
+    "types": ["node"]
   },
   "include": ["src/**/*.ts", "tests/**/*.ts"]
 }

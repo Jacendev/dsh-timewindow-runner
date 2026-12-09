@@ -50,6 +50,7 @@ plugin_manager install_bundle https://github.com/Jacendev/dsh-timewindow-runner
       name: '@local/dsh-timewindow-runner'
       config:
         tickMs: 15000            # 调度轮询间隔
+        dispatchTimeoutMs: 30000 # 单次派发超时（挂起的派发计为失败）
         language: zh             # Host 侧文案
         resumeRunningTasks: true # 重启后是否重放被打断的任务
         historyLimit: 200        # 保留的已完成任务记录数
@@ -69,7 +70,8 @@ plugin_manager install_bundle https://github.com/Jacendev/dsh-timewindow-runner
 ## 开发
 
 ```sh
-node --test            # 89 个单元与集成测试
+node --test            # 109 个单元与集成测试
+npm run typecheck      # 对 src/ 做 tsc --noEmit（先执行 `npm install` 安装开发工具）
 ```
 
 - `tests/timewindow.test.ts`：区间边界、跨午夜、下次开启时间戳、夏令时。

@@ -7,7 +7,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, utimes, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -166,6 +166,141 @@ describe('store', () => {
     assert.ok(warnings.some((line) => line.includes('corrupt')));
     const repaired = JSON.parse(await readFile(filePath, 'utf8')) as { version: number };
     assert.equal(repaired.version, 1);
+  });
+
+  it('quarantines valid JSON of the wrong shape instead of silently reseeding', async () => {
+    const filePath = await tempStatePath();
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, '[]', 'utf8');
+    const store = new RunnerStore({ filePath, now: () => shanghai('2026-12-08T10:00:00') });
+    const outcome = await store.load();
+    assert.equal(outcome.recovered, true);
+    assert.equal(store.state.executors.length, 1);
+    const siblings = await readdir(path.dirname(filePath));
+    assert.ok(siblings.some((name) => name.includes('.corrupt-')), 'wrong-shape document is preserved');
+    assert.equal(await readFile(filePath, 'utf8').then((text) => JSON.parse(text).version), 1);
+  });
+
+  it('rolls back in-memory mutations when a mutator bails or throws', async () => {
+    const filePath = await tempStatePath();
+    const store = new RunnerStore({ filePath, now: () => 1 });
+    await store.load();
+    await store.update((state) => {
+      state.seq = 999;
+      return false;
+    });
+    assert.equal(store.state.seq, 0);
+    await assert.rejects(() =>
+      store.update((state) => {
+        state.seq = 555;
+        throw new Error('boom');
+      }),
+    );
+    assert.equal(store.state.seq, 0);
+    const onDisk = JSON.parse(await readFile(filePath, 'utf8')) as { seq: number };
+    assert.equal(onDisk.seq, 0);
+  });
+
+  it('degrades snapshot-lessly instead of failing when state holds uncloneable values', async () => {
+    const store = new RunnerStore({ memoryOnly: true, now: () => 1 });
+    await store.load();
+    store.state.tasks.push({
+      id: 'poison',
+      sessionId: 's',
+      kind: 'chat',
+      executorId: 'immediate',
+      overflowPolicy: 'pause',
+      status: 'QUEUED_WAITING',
+      createdAt: 1,
+      chatPayload: { prompt: 'x', message: { fn: () => 1 } },
+    });
+    // structuredClone fails on the function value: update must still apply.
+    await store.update((state) => {
+      state.seq = 42;
+      return true;
+    });
+    assert.equal(store.state.seq, 42);
+  });
+
+  it('recovers automatically once a corrupted state file is valid again', async () => {
+    const filePath = await tempStatePath();
+    const store = new RunnerStore({ filePath, now: () => 1 });
+    await store.load();
+    const valid = await readFile(filePath, 'utf8');
+    await writeFile(filePath, '{ externally broken', 'utf8');
+    await assert.rejects(() => store.update(() => true), /refusing to overwrite/);
+    assert.equal(store.readFailed, true);
+    await writeFile(filePath, valid, 'utf8');
+    await store.update((state) => {
+      state.seq = 7;
+      return true;
+    });
+    assert.equal(store.readFailed, false);
+    assert.equal(JSON.parse(await readFile(filePath, 'utf8')).seq, 7);
+  });
+
+  it('refuses to overwrite an externally corrupted file on reload', async () => {
+    const filePath = await tempStatePath();
+    const store = new RunnerStore({ filePath, now: () => 1 });
+    await store.load();
+    await writeFile(filePath, '{ externally broken', 'utf8');
+    await assert.rejects(() => store.update(() => true), /refusing to overwrite/);
+    assert.equal(store.readFailed, true);
+    assert.equal(await readFile(filePath, 'utf8'), '{ externally broken');
+  });
+
+  it('remaps task and session references when a reserved executor id is repaired', () => {
+    const state = normalizeState({
+      executors: [{ id: 'immediate', name: 'legacy', startTime: '18:00', endTime: '09:00', timezone: SHANGHAI }],
+      activeExecutorIdBySession: { s1: 'immediate' },
+      tasks: [
+        { id: 't1', sessionId: 's1', kind: 'chat', executorId: 'immediate', status: 'QUEUED_WAITING', overflowPolicy: 'pause', chatPayload: { prompt: 'x' }, createdAt: 1 },
+      ],
+    }, 1);
+    assert.equal(state.executors[0]?.id, 'tw-1');
+    assert.equal(state.tasks[0]?.executorId, 'tw-1');
+    assert.equal(state.activeExecutorIdBySession['s1'], 'tw-1');
+  });
+
+  it('does not lose updates between two store instances sharing one file', async () => {
+    const filePath = await tempStatePath();
+    const first = new RunnerStore({ filePath, now: () => 1 });
+    const second = new RunnerStore({ filePath, now: () => 2 });
+    await first.load();
+    await second.load();
+    await first.update((state) => {
+      state.executors.push({ ...state.executors[0]!, id: 'tw-a', name: 'A' });
+      return true;
+    });
+    // `second` still holds its stale in-memory copy; its update must reload
+    // before mutating or it would erase tw-a.
+    await second.update((state) => {
+      state.executors.push({ ...state.executors[0]!, id: 'tw-b', name: 'B' });
+      return true;
+    });
+    const third = new RunnerStore({ filePath, now: () => 3 });
+    await third.load();
+    const ids = third.state.executors.map((executor) => executor.id);
+    assert.ok(ids.includes('tw-a'));
+    assert.ok(ids.includes('tw-b'));
+  });
+
+  it('prunes old corrupt backups down to the newest few', async () => {
+    const filePath = await tempStatePath();
+    const directory = path.dirname(filePath);
+    await mkdir(directory, { recursive: true });
+    for (let i = 0; i < 5; i += 1) {
+      const old = path.join(directory, `timewindow-runner.json.corrupt-${1000 + i}`);
+      await writeFile(old, 'old', 'utf8');
+      const past = new Date(Date.now() - (60 - i) * 60_000);
+      await utimes(old, past, past);
+    }
+    await writeFile(filePath, '{ not json', 'utf8');
+    const store = new RunnerStore({ filePath, now: () => shanghai('2026-12-08T10:00:00') });
+    const outcome = await store.load();
+    assert.equal(outcome.recovered, true);
+    const backups = (await readdir(directory)).filter((name) => name.includes('.corrupt-'));
+    assert.equal(backups.length, 3);
   });
 
   it('drops invalid rows instead of trusting them', () => {
@@ -428,8 +563,12 @@ describe('restart recovery', () => {
         { id: 't1', sessionId: 's', kind: 'chat', executorId: 'e', status: 'RUNNING', overflowPolicy: 'pause', chatPayload: { prompt: 'x' }, createdAt: 1 },
       ],
     });
-    recoverAfterRestart(state, shanghai('2026-12-08T20:00:00'), { requeueRunning: false });
+    const outcome = recoverAfterRestart(state, shanghai('2026-12-08T20:00:00'), { requeueRunning: false });
     assert.equal(state.tasks[0]?.status, 'FAILED');
+    // Callers persist recovery based on these counts; failed rows changed too.
+    assert.equal(outcome.failed.length, 1);
+    assert.equal(outcome.requeued.length, 0);
+    assert.equal(outcome.paused.length, 0);
   });
 });
 
@@ -452,6 +591,16 @@ describe('manual controls', () => {
     await assert.rejects(() => h.controller.runNow(task!.id), /正在执行其他任务/);
   });
 
+  it('refuses to resurrect a cancelled task with runNow', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    const task = await h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: night, prompt: 'run me' });
+    await h.controller.cancelTask(task!.id);
+    await assert.rejects(() => h.controller.runNow(task!.id), /不可运行/);
+    assert.equal(h.store.state.tasks[0]?.status, 'CANCELLED');
+    assert.equal(h.dispatches.length, 0);
+  });
+
   it('cancels a waiting task and switches its policy', async () => {
     const h = await harness();
     const night = executorId(h, '夜间错峰档');
@@ -464,12 +613,12 @@ describe('manual controls', () => {
     assert.deepEqual(h.controller.status().counts, { queued: 0, paused: 0, running: 0, total: 0 });
   });
 
-  it('marks dispatched work complete or failed from the Host callback', async () => {
+  it('marks dispatched chat work complete when the agent goes idle', async () => {
     const h = await harness();
     const night = executorId(h, '夜间错峰档');
     h.clock.set('2026-12-08T22:00:00');
     await h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: night, prompt: 'x' });
-    await h.controller.markTaskResult('s1', 'completed');
+    await h.controller.onAgentIdle('s1');
     assert.equal(h.store.state.tasks[0]?.status, 'COMPLETED');
     assert.equal(h.controller.status().counts.total, 0);
   });
@@ -549,6 +698,174 @@ describe('selection helpers', () => {
 });
 
 describe('regression fixes', () => {
+  it('rejects the reserved executor id and malformed ids, and normalizes times', async () => {
+    const h = await harness();
+    const base = {
+      name: 'x',
+      startTime: '9:00',
+      endTime: '18:00',
+      timezone: SHANGHAI,
+      defaultOverflowPolicy: 'pause' as const,
+      enabled: true,
+    };
+    await assert.rejects(() => h.controller.createExecutor({ ...base, id: 'immediate' }), /保留字/);
+    await assert.rejects(() => h.controller.createExecutor({ ...base, id: 'bad id!' }), /ID 无效/);
+    const created = await h.controller.createExecutor(base);
+    assert.equal(created.startTime, '09:00');
+    assert.equal(created.endTime, '18:00');
+  });
+
+  it('rejects an over-long prompt instead of bloating every state rewrite', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    await assert.rejects(
+      () => h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: night, prompt: 'x'.repeat(1_000_001) }),
+      /过长/,
+    );
+  });
+
+  it('lets an existing legacy executor id be edited under its own id', async () => {
+    const h = await harness();
+    await h.store.update((state) => {
+      state.executors.push({
+        id: 'my executor',
+        name: 'legacy',
+        startTime: '18:00',
+        endTime: '09:00',
+        timezone: SHANGHAI,
+        defaultOverflowPolicy: 'pause',
+        enabled: true,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      return true;
+    });
+    const updated = await h.controller.updateExecutor({
+      id: 'my executor',
+      name: 'renamed',
+      startTime: '19:00',
+      endTime: '08:00',
+      timezone: SHANGHAI,
+      defaultOverflowPolicy: 'continue',
+      enabled: true,
+    });
+    assert.equal(updated.name, 'renamed');
+  });
+
+  it('resets the dispatch-failure budget on runNow for a FAILED task', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    const task = await h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: night, prompt: 'x' });
+    await h.store.update((state) => {
+      const live = state.tasks.find((entry) => entry.id === task!.id)!;
+      live.status = 'FAILED';
+      live.attempts = 3;
+      return true;
+    });
+    h.controller.setHooks({
+      dispatchChat: async () => {
+        throw new Error('boom');
+      },
+      dispatchGoal: async () => {
+        throw new Error('boom');
+      },
+    });
+    await h.controller.runNow(task!.id);
+    const live = h.store.state.tasks[0];
+    assert.equal(live?.status, 'PAUSED_OUT_OF_WINDOW');
+    assert.equal(live?.attempts, 1);
+  });
+
+  it('rechecks the per-session serial rule inside the scheduler claim', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    const task = await h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: night, prompt: 'queued' });
+    assert.equal(task?.status, 'QUEUED_WAITING');
+    // Simulate another process having dispatched a different task for this
+    // session: rewrite the state file behind this process's back.
+    const doc = JSON.parse(await readFile(h.store.filePath, 'utf8')) as { tasks: Array<Record<string, unknown>> };
+    const other = JSON.parse(JSON.stringify(task)) as Record<string, unknown>;
+    other['id'] = 'other-task';
+    other['status'] = 'RUNNING';
+    doc.tasks.push(other);
+    await writeFile(h.store.filePath, JSON.stringify(doc), 'utf8');
+    h.clock.set('2026-12-08T20:00:00');
+    assert.equal(await h.scheduler.tick(), 0);
+    assert.equal(h.dispatches.length, 0);
+    assert.equal(h.store.state.tasks.find((entry) => entry.id === task!.id)?.status, 'QUEUED_WAITING');
+  });
+
+  it('aims a one-shot timer at the next window boundary', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    // Clock is 10:00 Shanghai; the night window opens at 18:00.
+    await h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: night, prompt: 'later' });
+    const timers: Array<{ callback: () => void; delay: number }> = [];
+    const scheduler = new Scheduler({
+      getState: () => h.store.state,
+      update: (mutator) => h.store.update(mutator),
+      now: () => h.clock.now,
+      dispatcher: {
+        dispatchChat: async (task) => {
+          h.dispatches.push({ ...task });
+        },
+        dispatchGoal: async (task) => {
+          h.dispatches.push({ ...task });
+        },
+      },
+      setInterval: () => ({}),
+      clearInterval: () => undefined,
+      setTimeout: (callback, delay) => {
+        const entry = { callback, delay };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimeout: () => undefined,
+    });
+    scheduler.start();
+    // Let the immediate first tick settle and schedule its boundary timer.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0]?.delay, 8 * 60 * 60 * 1000);
+    h.clock.set('2026-12-08T18:00:00');
+    timers[0]?.callback();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(h.dispatches.length, 1);
+    scheduler.stop();
+  });
+
+  it('times out a hung dispatch instead of wedging the scheduler', async () => {
+    const h = await harness();
+    const night = executorId(h, '夜间错峰档');
+    h.clock.set('2026-12-08T20:00:00');
+    await h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: night, prompt: 'hang' });
+    // The harness dispatcher already recorded the immediate dispatch; make a
+    // second task and drive it through a scheduler whose dispatcher hangs.
+    const second = await h.controller.submitTask({ sessionId: 's2', kind: 'chat', executorId: night, prompt: 'hang2' });
+    assert.equal(second?.status, 'RUNNING');
+    const hanging = new Scheduler({
+      getState: () => h.store.state,
+      update: (mutator) => h.store.update(mutator),
+      now: () => h.clock.now,
+      dispatchTimeoutMs: 30,
+      dispatcher: {
+        dispatchChat: () => new Promise<void>(() => undefined),
+        dispatchGoal: () => new Promise<void>(() => undefined),
+      },
+    });
+    // Park the second task back into the waiting state for the hanging scheduler.
+    await h.store.update((state) => {
+      const live = state.tasks.find((task) => task.id === second!.id);
+      if (live) live.status = 'QUEUED_WAITING';
+      return true;
+    });
+    assert.equal(await hanging.tick(), 1);
+    const parked = h.store.state.tasks.find((task) => task.id === second!.id);
+    assert.equal(parked?.status, 'PAUSED_OUT_OF_WINDOW');
+    assert.equal(parked?.attempts, 1);
+    await hanging.stop();
+  });
+
   it('marks a dispatch as a resume only when work had already started', () => {
     const make = (startedWork?: boolean): QueuedTask => ({
       id: 't',

@@ -15,6 +15,28 @@ export const DEFAULT_TICK_INTERVAL_MS = 15_000;
 /** Dispatch failures a task may accumulate before it is marked failed. */
 export const MAX_DISPATCH_FAILURES = 3;
 
+/** Upper bound for one dispatch attempt; a hung dispatcher must not wedge the queue. */
+export const DEFAULT_DISPATCH_TIMEOUT_MS = 30_000;
+
+/**
+ * Race a dispatch against a timeout. On timeout the attempt counts as a
+ * dispatch failure (the caller parks/fails the task through the usual budget);
+ * a late-settling dispatch is ignored — note it may still deliver its message,
+ * so this bounds liveness, not exactly-once delivery.
+ */
+export function withDispatchTimeout<T>(run: () => Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  const operation = run();
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return operation;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([operation, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
 /** Tasks that may be started by a tick. */
 export function isWaitingTask(task: QueuedTask): boolean {
   return task.status === 'QUEUED_WAITING' || task.status === 'PAUSED_OUT_OF_WINDOW';
@@ -168,6 +190,37 @@ export function markCancelled(task: QueuedTask, now: number): QueuedTask {
   return task;
 }
 
+/**
+ * Shared consecutive-failure bookkeeping for a failed dispatch: park the task
+ * with the error, or fail it once the budget is exhausted. Used by both the
+ * scheduler tick and the controller's manual dispatch so the rules cannot drift.
+ */
+export function recordDispatchFailure(
+  tasks: QueuedTask[],
+  taskId: string,
+  now: number,
+  message: string,
+): boolean {
+  const live = tasks.find((entry) => entry.id === taskId);
+  if (!live || live.status !== 'RUNNING') return false;
+  live.attempts = (live.attempts ?? 0) + 1;
+  if (live.attempts >= MAX_DISPATCH_FAILURES) {
+    markFailed(live, now, message);
+  } else {
+    markPaused(live, now);
+    live.lastError = message;
+  }
+  return true;
+}
+
+/** Reset the consecutive-failure budget after a successful dispatch. */
+export function clearDispatchAttempts(tasks: QueuedTask[], taskId: string): boolean {
+  const live = tasks.find((entry) => entry.id === taskId);
+  if (!live || live.attempts === undefined || live.attempts === 0) return false;
+  live.attempts = 0;
+  return true;
+}
+
 /** Put a task back in the queue (manual retry, or after a restart). */
 export function requeue(task: QueuedTask, now: number, reason?: string): QueuedTask {
   task.status = 'QUEUED_WAITING';
@@ -193,9 +246,10 @@ export function recoverAfterRestart(
   state: PersistedState,
   now: number,
   options: { requeueRunning?: boolean } = {},
-): { requeued: QueuedTask[]; paused: QueuedTask[] } {
+): { requeued: QueuedTask[]; paused: QueuedTask[]; failed: QueuedTask[] } {
   const requeued: QueuedTask[] = [];
   const paused: QueuedTask[] = [];
+  const failed: QueuedTask[] = [];
   const requeueRunning = options.requeueRunning !== false;
   const byId = new Map(state.executors.map((executor) => [executor.id, executor]));
 
@@ -205,6 +259,7 @@ export function recoverAfterRestart(
     const open = executor ? canDispatchNow(now, executor, { policy: task.overflowPolicy }) : false;
     if (!requeueRunning) {
       markFailed(task, now, 'interrupted by a Host restart');
+      failed.push(task);
       continue;
     }
     if (open || task.overflowPolicy === 'continue') {
@@ -218,7 +273,7 @@ export function recoverAfterRestart(
       paused.push(task);
     }
   }
-  return { requeued, paused };
+  return { requeued, paused, failed };
 }
 
 /** Counts for the badge in the composer. */
@@ -249,9 +304,14 @@ export interface SchedulerDeps {
   isSessionBusy?(sessionId: string): boolean;
   now?: () => number;
   intervalMs?: number;
+  /** Per-dispatch timeout; defaults to `DEFAULT_DISPATCH_TIMEOUT_MS`. */
+  dispatchTimeoutMs?: number;
   /** Injectable timer so tests do not sleep. */
   setInterval?: (callback: () => void, ms: number) => unknown;
   clearInterval?: (handle: unknown) => void;
+  /** One-shot timer aimed at the next window boundary; defaults to the host timer. */
+  setTimeout?: (callback: () => void, ms: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
   logger?: { warn(message: string, error?: unknown): void; info?(message: string): void };
 }
 
@@ -262,7 +322,10 @@ export interface SchedulerDeps {
 export class Scheduler {
   #deps: SchedulerDeps;
   #timer: unknown = null;
+  #boundaryTimer: unknown = null;
+  #started = false;
   #running = false;
+  #inflight: Promise<number> | null = null;
   #lastTickAt: number | undefined;
   #lastError: string | undefined;
   #now: () => number;
@@ -282,31 +345,77 @@ export class Scheduler {
 
   start(): void {
     if (this.#timer !== null) return;
+    this.#started = true;
     const setIntervalFn = this.#deps.setInterval ?? ((callback, ms) => globalThis.setInterval(callback, ms));
     this.#timer = setIntervalFn(() => {
-      void this.tick().catch((error: unknown) => {
-        this.#lastError = error instanceof Error ? error.message : String(error);
-        this.#deps.logger?.warn('timewindow-runner: scheduler tick failed', error);
-      });
+      void this.#tickSafely('scheduler tick failed');
     }, this.#deps.intervalMs ?? DEFAULT_TICK_INTERVAL_MS);
-    // A tick every 15s alone would delay a window opening by up to 15s; the
-    // service additionally schedules a one-shot timer for the exact boundary.
-    void this.tick().catch((error: unknown) => {
-      this.#lastError = error instanceof Error ? error.message : String(error);
-      this.#deps.logger?.warn('timewindow-runner: first scheduler tick failed', error);
-    });
+    // A tick every 15s alone would delay a window opening by up to the poll
+    // interval; each tick additionally aims a one-shot timer at the exact
+    // next boundary (see #scheduleBoundary).
+    void this.#tickSafely('first scheduler tick failed');
   }
 
-  stop(): void {
-    if (this.#timer === null) return;
-    const clearIntervalFn = this.#deps.clearInterval ?? ((handle: unknown) => globalThis.clearInterval(handle as ReturnType<typeof setInterval>));
-    clearIntervalFn(this.#timer);
-    this.#timer = null;
+  /** Stop timers and wait for any in-flight tick (bounded by the sum of its dispatch timeouts). */
+  async stop(): Promise<void> {
+    this.#started = false;
+    if (this.#timer !== null) {
+      const clearIntervalFn = this.#deps.clearInterval ?? ((handle: unknown) => globalThis.clearInterval(handle as ReturnType<typeof setInterval>));
+      clearIntervalFn(this.#timer);
+      this.#timer = null;
+    }
+    this.#clearBoundaryTimer();
+    const inflight = this.#inflight;
+    if (inflight) await inflight.catch(() => undefined);
+  }
+
+  async #tickSafely(label: string): Promise<void> {
+    try {
+      await this.tick();
+    } catch (error: unknown) {
+      this.#lastError = error instanceof Error ? error.message : String(error);
+      this.#deps.logger?.warn(`timewindow-runner: ${label}`, error);
+    }
+  }
+
+  /** Aim a one-shot timer at the next window opening, replacing any pending one. */
+  #scheduleBoundary(): void {
+    this.#clearBoundaryTimer();
+    if (!this.#started) return;
+    const state = this.#deps.getState();
+    const next = nextDispatchAt(state.tasks, state.executors, this.#now());
+    if (next === null) return;
+    const delay = next - this.#now();
+    // Already due (e.g. blocked by a busy session): the poll will retry; a
+    // zero-delay timer here would spin.
+    if (delay <= 0) return;
+    const setTimeoutFn = this.#deps.setTimeout ?? ((callback: () => void, ms: number) => globalThis.setTimeout(callback, ms));
+    this.#boundaryTimer = setTimeoutFn(() => {
+      this.#boundaryTimer = null;
+      void this.#tickSafely('boundary tick failed');
+    }, delay);
+  }
+
+  #clearBoundaryTimer(): void {
+    if (this.#boundaryTimer === null) return;
+    const clearTimeoutFn = this.#deps.clearTimeout ?? ((handle: unknown) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>));
+    clearTimeoutFn(this.#boundaryTimer);
+    this.#boundaryTimer = null;
   }
 
   /** Run one scheduling pass; concurrent calls return immediately. */
   async tick(): Promise<number> {
     if (this.#running) return 0;
+    const run = this.#tickOnce();
+    this.#inflight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.#inflight === run) this.#inflight = null;
+    }
+  }
+
+  async #tickOnce(): Promise<number> {
     this.#running = true;
     const now = this.#now();
     try {
@@ -319,46 +428,45 @@ export class Scheduler {
       for (const decision of decisions) {
         const { task } = decision;
         // Claim the task before dispatching so a concurrent tick cannot double-run it.
+        // Recheck the per-session serial rule inside the claim: the selection
+        // ran on this process's snapshot, but the update may have reloaded a
+        // document where another process already dispatched this session.
         let claimed = false;
         await this.#deps.update((state) => {
           const live = state.tasks.find((entry) => entry.id === task.id);
           if (!live || !isWaitingTask(live)) return false;
+          const sessionBusy = state.tasks.some(
+            (entry) => entry.id !== live.id && entry.sessionId === live.sessionId && entry.status === 'RUNNING',
+          );
+          if (sessionBusy) return false;
           markDispatched(live, now);
           claimed = true;
           return true;
         });
         if (!claimed) continue;
         dispatched += 1;
+        // The claim's update may have reloaded the state from disk (store
+        // cross-process safety), replacing task objects; dispatch the live
+        // record so dispatchMode and claim mutations are visible.
+        const liveTask = this.#deps.getState().tasks.find((entry) => entry.id === task.id) ?? task;
         try {
-          if (task.kind === 'goal') await this.#deps.dispatcher.dispatchGoal(task);
-          else await this.#deps.dispatcher.dispatchChat(task);
+          const timeoutMs = this.#deps.dispatchTimeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
+          if (liveTask.kind === 'goal') {
+            await withDispatchTimeout(() => this.#deps.dispatcher.dispatchGoal(liveTask), timeoutMs, `dispatch of ${task.id}`);
+          } else {
+            await withDispatchTimeout(() => this.#deps.dispatcher.dispatchChat(liveTask), timeoutMs, `dispatch of ${task.id}`);
+          }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           this.#lastError = message;
           this.#deps.logger?.warn(`timewindow-runner: dispatch of ${task.id} failed`, error);
-          await this.#deps.update((state) => {
-            const live = state.tasks.find((entry) => entry.id === task.id);
-            if (!live || live.status !== 'RUNNING') return false;
-            live.attempts = (live.attempts ?? 0) + 1;
-            if (live.attempts >= MAX_DISPATCH_FAILURES) {
-              markFailed(live, this.#now(), message);
-            } else {
-              markPaused(live, this.#now());
-              live.lastError = message;
-            }
-            return true;
-          });
+          await this.#deps.update((state) => recordDispatchFailure(state.tasks, task.id, this.#now(), message));
           continue;
         }
         // A successful dispatch clears the consecutive-failure budget; a
         // bookkeeping failure must not turn into a dispatch failure.
         try {
-          await this.#deps.update((state) => {
-            const live = state.tasks.find((entry) => entry.id === task.id);
-            if (!live || live.attempts === undefined || live.attempts === 0) return false;
-            live.attempts = 0;
-            return true;
-          });
+          await this.#deps.update((state) => clearDispatchAttempts(state.tasks, task.id));
         } catch (error) {
           this.#deps.logger?.warn('timewindow-runner: could not clear the dispatch-failure budget', error);
         }
@@ -367,6 +475,7 @@ export class Scheduler {
       return dispatched;
     } finally {
       this.#running = false;
+      this.#scheduleBoundary();
     }
   }
 }

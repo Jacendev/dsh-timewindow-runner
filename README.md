@@ -25,8 +25,8 @@ The agent can do the same through the `timewindow` tool (`status`, `list`, `queu
 |---|---|---|
 | Time window math | `src/shared/timewindow.ts` | Pure functions: `HH:mm` parsing, timezone-aware minute extraction, same-day and overnight interval tests, next-boundary and window-close timestamps, DST-safe zone arithmetic. |
 | Messages | `src/shared/messages.ts` | Builds, validates, and replays the exact `UserMessage` the agent loop claimed. |
-| Store | `src/host/store.ts` | One JSON document, serialized writes, temp-file + `rename` publication, corruption quarantine, schema repair on load. |
-| Scheduler | `src/host/scheduler.ts` | Pure queue state machine plus the 15-second tick: selects at most one waiting task per session, in submission order, when its window is open. Restart recovery lives here. |
+| Store | `src/host/store.ts` | One JSON document, serialized writes behind a cross-process lock file (reload-before-update, so two Hosts sharing one file cannot lose each other's writes), fsynced temp-file + `rename` publication, corruption quarantine (newest 3 kept), schema repair on load. |
+| Scheduler | `src/host/scheduler.ts` | Pure queue state machine plus the 15-second tick and a one-shot timer aimed at the next window boundary: selects at most one waiting task per session, in submission order, when its window is open. Restart recovery lives here. |
 | Controller | `src/host/controller.ts` | Executor CRUD, submission, manual run, cancel, policy changes, queue view models, and the dispatch-failure budget. |
 | Interceptor | `src/host/interceptor.ts` | The `agent/pre-step` gate, `agent/status` settlement, and `goal/changed` parking. |
 | Transport | `src/host/routes.ts` | One HTTP route (`/timewindow-runner/*`) behind the Connection fence. |
@@ -65,6 +65,7 @@ The patch row accepts:
       name: '@local/dsh-timewindow-runner'
       config:
         tickMs: 15000            # scheduling poll
+        dispatchTimeoutMs: 30000 # per-dispatch timeout (a hung dispatch counts as a failure)
         language: zh             # host-side labels
         resumeRunningTasks: true # replay work interrupted by a restart
         historyLimit: 200        # finished task records kept on disk
@@ -84,12 +85,13 @@ The patch row accepts:
 ## Development
 
 ```sh
-node --test            # 89 unit and integration tests
+node --test            # 109 unit and integration tests
+npm run typecheck      # tsc --noEmit over src/ (after `npm install` for the dev tools)
 ```
 
 `tests/timewindow.test.ts` covers interval boundaries, overnight windows, exact next-start timestamps, and DST changes. `tests/state-machine.test.ts` covers queueing, dispatch, checkpoint pause, restart recovery, store durability, the dispatch-failure budget, and goal bookkeeping. `tests/host.test.ts` loads the real plugin against a fake Harness context and exercises interception, scheduling, RPC, the tool, goal re-arming, and the manual-run bypass. `tests/client.test.ts` evaluates the browser store in a VM and checks per-session refresh ordering.
 
-`tsconfig.json` is for editors only (`noEmit`, `erasableSyntaxOnly`): the runtime relies on Node's type stripping, so source files stay erasable and no build output is shipped.
+`tsconfig.json` serves editors and `npm run typecheck` (`noEmit`, `erasableSyntaxOnly`): the runtime relies on Node's type stripping, so source files stay erasable and no build output is shipped.
 
 ## License
 

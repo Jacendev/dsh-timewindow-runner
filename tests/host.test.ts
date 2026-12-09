@@ -252,8 +252,13 @@ async function harness(options: HarnessOptions = {}): Promise<Harness> {
     now: () => clock.now,
     executors,
   }) as unknown as () => void;
-  // Let the asynchronous bootstrap (load + recovery + scheduler start) settle.
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  // Wait for the asynchronous bootstrap (load + recovery + scheduler start)
+  // instead of sleeping a guessed duration: the scheduler registers its
+  // interval only after the load settles.
+  const deadline = Date.now() + 3000;
+  while (ctx.intervals.length === 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 
   const call = async (op: string, body?: unknown) => {
     const route = routes[0];
@@ -294,6 +299,24 @@ async function preStep(h: Harness, message: unknown, step = 1): Promise<unknown>
     },
   );
   return { result, delegated };
+}
+
+/** Poll until `check` holds (settlement handlers are fire-and-forget async). */
+async function waitForCondition(check: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return check();
+}
+
+async function waitForTaskStatus(h: Harness, status: string, id?: string, timeoutMs = 3000): Promise<boolean> {
+  return waitForCondition(async () => {
+    const tasks = (await h.call('tasks', { includeFinished: true })).payload.value;
+    const task = id ? tasks.find((entry: { id: string }) => entry.id === id) : tasks[0];
+    return task?.status === status;
+  }, timeoutMs);
 }
 
 describe('host plugin', () => {
@@ -474,6 +497,42 @@ describe('host plugin', () => {
     await h.close();
   });
 
+  it('scopes the agent tool to the calling session', async () => {
+    const h = await harness({ allDayExecutor: true });
+    await h.call('select', { sessionId: h.agent.id, executorId: 'tw-1', overflowPolicy: 'pause' });
+    const tool = h.tools[0] as {
+      execute(args: unknown, exec: unknown): Promise<{ summary: string; taskId?: string }>;
+    };
+    const queued = await tool.execute({ action: 'queue', prompt: 'mine' }, { agent: h.agent });
+    const taskId = queued.taskId;
+    assert.ok(taskId);
+    // Another session (or a prompt-injected agent) cannot touch this task.
+    await assert.rejects(
+      () => tool.execute({ action: 'cancel', task_id: taskId }, { agent: { id: 'other-session' } }),
+      /unknown task/,
+    );
+    await assert.rejects(
+      () => tool.execute({ action: 'run_now', task_id: taskId }, { agent: { id: 'other-session' } }),
+      /unknown task/,
+    );
+    const foreign = await tool.execute({ action: 'status' }, { agent: { id: 'other-session' } });
+    assert.match(foreign.summary, /queued=0/);
+    // No session in the exec context at all: fail closed instead of leaking
+    // the global queue.
+    await assert.rejects(() => tool.execute({ action: 'status' }, {}), /requires a session/);
+    await assert.rejects(() => tool.execute({ action: 'list' }, {}), /requires a session/);
+    const own = await tool.execute({ action: 'list' }, { agent: h.agent });
+    assert.match(own.summary, /mine|Queued|QUEUED|RUNNING/);
+    await h.close();
+  });
+
+  it('rejects mutating RPC operations over GET', async () => {
+    const h = await harness();
+    const response = await h.call('cancel');
+    assert.equal(response.status, 405);
+    await h.close();
+  });
+
   it('settles a chat task when the agent goes idle', async () => {
     const h = await harness({ allDayExecutor: true });
     await h.call('select', { sessionId: h.agent.id, executorId: 'tw-1', overflowPolicy: 'pause' });
@@ -486,6 +545,7 @@ describe('host plugin', () => {
     await h.call('run-now', { taskId });
     assert.equal(h.agent.followups.length >= 1, true);
     await h.ctx.emit('agent/status', { agent: h.agent, status: 'idle' });
+    assert.equal(await waitForTaskStatus(h, 'COMPLETED'), true, 'idle settlement must complete the task');
     const finished = (await h.call('tasks', { includeFinished: true })).payload.value;
     assert.equal(finished[0]?.status, 'COMPLETED');
     await h.close();
@@ -557,7 +617,7 @@ function goalState(now: number): unknown {
         executorId: 'tw-1',
         overflowPolicy: 'pause',
         status: 'RUNNING',
-        goalPayload: { objective: 'ship the release', goalId: 'g1', currentStep: 0 },
+        goalPayload: { objective: 'ship the release', goalId: 'g1' },
         createdAt: now - 1000,
         seq: 1,
       },
@@ -596,6 +656,7 @@ describe('fixed regressions', () => {
     assert.equal(running?.status, 'RUNNING');
     h.agent.status = 'idle';
     await h.ctx.emit('agent/status', { agent: h.agent, status: 'idle' });
+    assert.equal(await waitForTaskStatus(h, 'COMPLETED', queued.id), true, 'idle settlement must complete the task');
     const finished = (await h.call('tasks', { includeFinished: true })).payload.value.find(
       (task: { id: string }) => task.id === queued.id,
     );
@@ -713,7 +774,7 @@ describe('fixed regressions', () => {
       },
       preload: (at) => goalState(at),
     });
-    assert.equal(calls.resume, 1, 'a disarmed active Goal must be resumed');
+    assert.equal(await waitForCondition(() => calls.resume === 1), true, 'a disarmed active Goal must be resumed');
     assert.equal(h.agent.followups.length, 0, 're-arming must not add a competing prompt');
     const tasks = (await h.call('tasks')).payload.value;
     assert.equal(tasks[0]?.status, 'RUNNING');
@@ -762,12 +823,12 @@ describe('fixed regressions', () => {
       },
       preload: (at) => goalState(at),
     });
-    assert.equal(h.agent.followups.length, 1, 'the running Goal task was dispatched');
+    assert.equal(await waitForCondition(() => h.agent.followups.length === 1), true, 'the running Goal task was dispatched');
     await h.ctx.emit('goal/changed', {
       agent: h.agent,
       change: { operation: 'clear', cleared: { id: 'g1', revision: 5 }, clearedAt: 1 },
     });
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(await waitForTaskStatus(h, 'CANCELLED'), true, 'clearing the Goal must cancel its task');
     const finished = (await h.call('tasks', { includeFinished: true })).payload.value;
     assert.equal(finished[0]?.status, 'CANCELLED');
     await h.close();
