@@ -19,7 +19,7 @@ import type {
   TimeWindowExecutor,
 } from '../shared/types.ts';
 import { IMMEDIATE_EXECUTOR_ID } from '../shared/types.ts';
-import { formatTimeOfDay, isValidTimeOfDay, isValidTimezone, parseTimeOfDay } from '../shared/timewindow.ts';
+import { formatTimeOfDay, isValidCalendarDate, isValidTimeOfDay, isValidTimezone, parseTimeOfDay } from '../shared/timewindow.ts';
 
 export const STATE_VERSION = 1 as const;
 export const DEFAULT_TIMEZONE = 'Asia/Shanghai';
@@ -47,6 +47,9 @@ export interface SeedExecutor {
   name: string;
   startTime: string;
   endTime: string;
+  /** Optional `YYYY-MM-DD` active-range bounds; absent means daily forever. */
+  dateStart?: string;
+  dateEnd?: string;
   timezone?: string;
   defaultOverflowPolicy?: OverflowPolicy;
 }
@@ -78,13 +81,28 @@ function normalizeTimeOfDay(value: string): string {
   return minutes === null ? value : formatTimeOfDay(minutes);
 }
 
+/**
+ * A valid `YYYY-MM-DD` bound, trimmed; anything else (absent, empty, or a
+ * date that does not exist) means "no bound on that side". Invalid bounds in
+ * a hand-edited file degrade to unbounded instead of dropping the executor.
+ */
+function normalizeDateBound(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && isValidCalendarDate(trimmed) ? trimmed : undefined;
+}
+
 /** Build a stored executor from user input, filling timestamps. */
 export function createExecutor(seed: SeedExecutor, index: number, now: number): TimeWindowExecutor {
+  const dateStart = normalizeDateBound(seed.dateStart);
+  const dateEnd = normalizeDateBound(seed.dateEnd);
   return {
     id: `tw-${index + 1}`,
     name: seed.name,
     startTime: normalizeTimeOfDay(seed.startTime),
     endTime: normalizeTimeOfDay(seed.endTime),
+    ...(dateStart ? { dateStart } : {}),
+    ...(dateEnd ? { dateEnd } : {}),
     timezone: seed.timezone ?? DEFAULT_TIMEZONE,
     defaultOverflowPolicy: seed.defaultOverflowPolicy ?? 'pause',
     enabled: true,
@@ -117,11 +135,15 @@ function normalizeExecutor(raw: unknown, index: number, now: number): TimeWindow
   if (!isValidTimeOfDay(startTime) || !isValidTimeOfDay(endTime)) return null;
   const timezone = typeof raw.timezone === 'string' && isValidTimezone(raw.timezone) ? raw.timezone : DEFAULT_TIMEZONE;
   const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : now;
+  const dateStart = normalizeDateBound(raw.dateStart);
+  const dateEnd = normalizeDateBound(raw.dateEnd);
   return {
     id: typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : `tw-${index + 1}`,
     name: typeof raw.name === 'string' && raw.name.trim().length > 0 ? raw.name.trim() : `执行器 ${index + 1}`,
     startTime: normalizeTimeOfDay(startTime),
     endTime: normalizeTimeOfDay(endTime),
+    ...(dateStart ? { dateStart } : {}),
+    ...(dateEnd ? { dateEnd } : {}),
     timezone,
     defaultOverflowPolicy: normalizePolicy(raw.defaultOverflowPolicy, 'pause'),
     enabled: raw.enabled !== false,

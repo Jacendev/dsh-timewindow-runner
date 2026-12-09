@@ -4,8 +4,8 @@ A DeepSeek Harness (`dsh`) bundle that runs chat prompts and Goal tasks **only i
 
 English | [中文](README.zh.md)
 
-- **Executors**: `immediate` (the built-in pass-through) plus any number of named windows such as `12:00-14:00`, `18:00-09:00` (overnight), or `00:00-00:00` (all day).
-- **Overflow policy per task**: `pause` parks running work at the next safe checkpoint when the window closes and resumes it in the next window; `continue` let it finish.
+- **Executors**: `immediate` (the built-in pass-through) plus any number of named windows such as `12:00-14:00`, `18:00-09:00` (overnight), or `00:00-00:00` (all day). An executor may also carry an optional absolute date range (e.g. Dec 1–5), so its daily window only opens inside that range; empty means no bound, and the default is still daily forever.
+- **Overflow policy per task**: `pause` parks running work at the next safe checkpoint when the window closes and resumes it in the next window; `continue` let it finish. The policy applies to the date-range end too: `continue` runs past it to completion, while `pause` stays parked past the range until you run it now, extend the range, or switch executor.
 - **Zero-token queueing**: a prompt submitted outside its window never reaches the model. It is stored, shown above the composer, and replayed verbatim when the window opens.
 - **Goal tasks**: a Goal armed outside the window is parked and resumed later instead of burning rounds at the wrong time.
 - **Durable**: `$DSH_HOME/timewindow-runner.json`, written atomically, recovered after a crash or restart.
@@ -15,7 +15,7 @@ English | [中文](README.zh.md)
 1. In the composer tool row, open the clock chip and pick a time window executor (`立即执行` / `Run immediately` stays the default).
 2. Choose the overflow policy for this session: `超窗暂停` (`Pause at window end`) or `超窗继续` (`Finish after window end`).
 3. Submit as usual. Outside the window the chip shows a queue badge and the band above the composer lists the waiting task with its next run time, plus **Run now** and **Cancel**. **Run now** overrides the window for that task until it settles, then the normal gate applies again.
-4. `Manage time windows…` in the chip opens the executor editor: add, edit, delete, and enable executors, pick a default policy, and set the window times on two snapping scroll wheels (hours and minutes; keyboard arrows, PageUp/PageDown, Home/End work too).
+4. `Manage time windows…` in the chip opens the executor editor: add, edit, delete, and enable executors, pick a default policy, set the window times on two snapping scroll wheels (hours and minutes; keyboard arrows, PageUp/PageDown, Home/End work too), and optionally bound the executor to an absolute date range with the start/end date fields (leave empty for no limit).
 
 The agent can do the same through the `timewindow` tool (`status`, `list`, `queue`, `run_now`, `cancel`, `set_policy`, and the executor actions).
 
@@ -23,7 +23,7 @@ The agent can do the same through the `timewindow` tool (`status`, `list`, `queu
 
 | Piece | File | Role |
 |---|---|---|
-| Time window math | `src/shared/timewindow.ts` | Pure functions: `HH:mm` parsing, timezone-aware minute extraction, same-day and overnight interval tests, next-boundary and window-close timestamps, DST-safe zone arithmetic. |
+| Time window math | `src/shared/timewindow.ts` | Pure functions: `HH:mm` parsing, timezone-aware minute extraction, same-day and overnight interval tests, optional date-range phases (an instance's start date must lie in range), next-boundary and window-close timestamps, DST-safe zone arithmetic. |
 | Messages | `src/shared/messages.ts` | Builds, validates, and replays the exact `UserMessage` the agent loop claimed. |
 | Store | `src/host/store.ts` | One JSON document, serialized writes behind a cross-process lock file (reload-before-update, so two Hosts sharing one file cannot lose each other's writes), fsynced temp-file + `rename` publication, corruption quarantine (newest 3 kept), schema repair on load. |
 | Scheduler | `src/host/scheduler.ts` | Pure queue state machine plus the 15-second tick and a one-shot timer aimed at the next window boundary: selects at most one waiting task per session, in submission order, when its window is open. Restart recovery lives here. |
@@ -74,7 +74,7 @@ The patch row accepts:
 
 ## Requirements and limitations
 
-- Time windows are wall-clock ranges in an IANA timezone; there are no date ranges, weekday masks, or multiple ranges per executor.
+- Time windows are wall-clock ranges in an IANA timezone. An executor's optional date range (`dateStart`/`dateEnd`, `YYYY-MM-DD`, inclusive, in its timezone) bounds which instances open: an overnight instance is anchored to the date it starts on, so the one starting on `dateEnd` runs to its normal morning end, while the instance that started the day before `dateStart` does not count as the range's first morning. Each bound is independent — a start alone means "from that date, daily", an end alone means "daily until that date", and neither (the default) means daily forever. There are no weekday masks or multiple time ranges per executor.
 - A prompt suppressed outside its window is not written to the session log as a `user/message`; it reappears when it actually runs. Its queue entry lives in the band above the composer, which polls the Host every 3 seconds — expect up to that delay before the queued task appears. A dispatch that fails stays visible in that band with its error and a **Retry** action instead of silently disappearing.
 - A paused **chat** task that already reached a model step resumes with a short continuation message. A task parked before its first step replays its original prompt instead, so a prompt is never delivered twice. Goal tasks resume through the Goal service (and are re-armed after a Host restart), so their own round prompts continue unchanged.
 - Under `pause`, the checkpoint runs before the next model step. A single long streaming step finishes before the pause applies.
@@ -85,11 +85,11 @@ The patch row accepts:
 ## Development
 
 ```sh
-node --test            # 109 unit and integration tests
+node --test            # 141 unit and integration tests
 npm run typecheck      # tsc --noEmit over src/ (after `npm install` for the dev tools)
 ```
 
-`tests/timewindow.test.ts` covers interval boundaries, overnight windows, exact next-start timestamps, and DST changes. `tests/state-machine.test.ts` covers queueing, dispatch, checkpoint pause, restart recovery, store durability, the dispatch-failure budget, and goal bookkeeping. `tests/host.test.ts` loads the real plugin against a fake Harness context and exercises interception, scheduling, RPC, the tool, goal re-arming, and the manual-run bypass. `tests/client.test.ts` evaluates the browser store in a VM and checks per-session refresh ordering.
+`tests/timewindow.test.ts` covers interval boundaries, overnight windows, exact next-start timestamps, DST changes, and date-range phases. `tests/state-machine.test.ts` covers queueing, dispatch, checkpoint pause, date-range expiry and recovery, store durability, the dispatch-failure budget, and goal bookkeeping. `tests/host.test.ts` loads the real plugin against a fake Harness context and exercises interception, scheduling, RPC, the tool, goal re-arming, and the manual-run bypass. `tests/client.test.ts` evaluates the browser store in a VM and checks per-session refresh ordering.
 
 `tsconfig.json` serves editors and `npm run typecheck` (`noEmit`, `erasableSyntaxOnly`): the runtime relies on Node's type stripping, so source files stay erasable and no build output is shipped.
 

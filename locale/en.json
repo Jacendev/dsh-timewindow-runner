@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Time window runner",
-    "description": "Runs work only inside the time windows you define. Pick a window executor in the composer, then submit as usual: outside its window the prompt or Goal is stored without any model request, and the queue runner starts it when the window opens. Choose “pause at window end” to park long work at the next safe checkpoint, or “continue” to let it finish. Manage windows in the composer's clock button, where start and end times use scroll wheels; waiting and paused tasks are listed in its queue badge.",
+    "description": "Runs work only inside the time windows you define. Pick a window executor in the composer, then submit as usual: outside its window the prompt or Goal is stored without any model request, and the queue runner starts it when the window opens. Optionally bound an executor to an absolute date range (e.g. Dec 1–5): its daily window then only opens inside that range, and the overflow policy governs the range end too. Choose “pause at window end” to park long work at the next safe checkpoint, or “continue” to let it finish. Manage windows in the composer's clock button, where start and end times use scroll wheels; waiting and paused tasks are listed in its queue badge.",
     "detail": "docs/DETAIL.md"
   }
 }

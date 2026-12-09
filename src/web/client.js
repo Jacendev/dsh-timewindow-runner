@@ -79,6 +79,14 @@ window.__ModuleLoader__.load({
       'manager.namePlaceholder': '例如：夜间错峰档',
       'manager.start': '开始时间',
       'manager.end': '结束时间',
+      'manager.dateStart': '开始日期',
+      'manager.dateEnd': '结束日期',
+      'manager.dateRangeHint': '留空表示不限制日期（每天循环）；填写后仅在该日期范围内开启。跨午夜窗口以开始日期为准：结束日期当晚开始的窗口会跑到次日结束时间。',
+      'manager.dateFrom': '自 {date} 起',
+      'manager.dateUntil': '截至 {date}',
+      'manager.dateWithin': '{start} 至 {end}',
+      'manager.dateRangeInvalid': '开始日期不能晚于结束日期',
+      'executor.dateExpired': '已超过日期范围，不会自动执行，请手动执行或调整日期范围',
       'wheel.hours': '小时',
       'wheel.minutes': '分钟',
       'wheel.hint': '滚动或使用方向键选择时间',
@@ -98,6 +106,7 @@ window.__ModuleLoader__.load({
       'state.badgeZero': '队列为空',
       'error.prefix': '操作失败：',
       'field.invalidTime': '时间格式应为 HH:mm',
+      'field.invalidDate': '日期应为 YYYY-MM-DD',
     };
 
     const en = {
@@ -145,6 +154,14 @@ window.__ModuleLoader__.load({
       'manager.namePlaceholder': 'e.g. Night off-peak',
       'manager.start': 'Start',
       'manager.end': 'End',
+      'manager.dateStart': 'Start date',
+      'manager.dateEnd': 'End date',
+      'manager.dateRangeHint': 'Leave empty for no date limit (repeats daily). When set, the window only opens inside this date range. An overnight window is anchored to its start date: the window starting on the end date runs to its usual end the next morning.',
+      'manager.dateFrom': 'from {date}',
+      'manager.dateUntil': 'until {date}',
+      'manager.dateWithin': '{start} to {end}',
+      'manager.dateRangeInvalid': 'Start date must not be after the end date',
+      'executor.dateExpired': 'Past the date range: will not run automatically — run it manually or adjust the range',
       'wheel.hours': 'Hour',
       'wheel.minutes': 'Minute',
       'wheel.hint': 'Scroll the wheels, or use the arrow keys',
@@ -164,6 +181,7 @@ window.__ModuleLoader__.load({
       'state.badgeZero': 'Queue empty',
       'error.prefix': 'Action failed: ',
       'field.invalidTime': 'Time must be HH:mm',
+      'field.invalidDate': 'Date must be YYYY-MM-DD',
     };
 
     /* ---------------------------------------------------------------- *
@@ -445,13 +463,23 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function dateRangeLabel(t, executor) {
+      const start = typeof executor.dateStart === 'string' ? executor.dateStart : '';
+      const end = typeof executor.dateEnd === 'string' ? executor.dateEnd : '';
+      if (start && end) return t('manager.dateWithin').replace('{start}', start).replace('{end}', end);
+      if (start) return t('manager.dateFrom').replace('{date}', start);
+      if (end) return t('manager.dateUntil').replace('{date}', end);
+      return '';
+    }
+
     function describeExecutor(t, executor) {
       const windowText = executor.startTime === executor.endTime ? t('manager.allDay') : `${executor.startTime}-${executor.endTime}`;
+      const rangeText = dateRangeLabel(t, executor);
       const overnight = executor.startTime > executor.endTime ? ` · ${t('manager.overnight')}` : '';
       const state = executor.enabled === false
         ? ` · ${t('manager.disabled')}`
         : ` · ${executor.open ? t('executor.windowOpen') : t('executor.windowClosed')}`;
-      return `${windowText}${overnight} · ${executor.timezone}${state}`;
+      return `${rangeText ? `${rangeText} ` : ''}${windowText}${overnight} · ${executor.timezone}${state}`;
     }
 
     function nextRunText(t, task) {
@@ -757,6 +785,13 @@ window.__ModuleLoader__.load({
         !isImmediate && selection?.nextOpenAt
           ? h('div', { className: 'twr-hint twr-hint-strong' }, `${t('executor.nextOpen')}: ${formatClock(selection.nextOpenAt)}`)
           : null,
+        !isImmediate &&
+        selection &&
+        !selection.open &&
+        !selection.nextOpenAt &&
+        executors.find((executor) => executor.id === selection.executorId)?.dateEnd
+          ? h('div', { className: 'twr-hint twr-hint-strong' }, t('executor.dateExpired'))
+          : null,
         counts.total > 0
           ? h('div', { className: 'twr-hint' }, `${t('queue.title')}: ${counts.total}`)
           : null,
@@ -923,6 +958,19 @@ window.__ModuleLoader__.load({
      * ---------------------------------------------------------------- */
 
     const TIME_PATTERN = /^([01]?\d|2[0-3]):[0-5]\d$/;
+    const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+    /** True for a real calendar date in `YYYY-MM-DD` form (rejects e.g. Feb 30). */
+    function isValidDateString(value) {
+      if (!DATE_PATTERN.test(value)) return false;
+      const parts = value.split('-').map(Number);
+      const probe = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+      return (
+        probe.getUTCFullYear() === parts[0] &&
+        probe.getUTCMonth() === parts[1] - 1 &&
+        probe.getUTCDate() === parts[2]
+      );
+    }
 
     // Five 28px rows with the middle one centered: one wheel turn = one row.
     const WHEEL_ITEM_HEIGHT = 28;
@@ -1094,7 +1142,7 @@ window.__ModuleLoader__.load({
      * ---------------------------------------------------------------- */
 
     function emptyDraft() {
-      return { id: '', name: '', startTime: '18:00', endTime: '09:00', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause', enabled: true };
+      return { id: '', name: '', startTime: '18:00', endTime: '09:00', dateStart: '', dateEnd: '', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause', enabled: true };
     }
 
     function ManagerModal(props) {
@@ -1148,12 +1196,25 @@ window.__ModuleLoader__.load({
           setFormError(t('field.invalidTime'));
           return;
         }
+        const dateStart = (draft.dateStart ?? '').trim();
+        const dateEnd = (draft.dateEnd ?? '').trim();
+        if ((dateStart && !isValidDateString(dateStart)) || (dateEnd && !isValidDateString(dateEnd))) {
+          setFormError(t('field.invalidDate'));
+          return;
+        }
+        if (dateStart && dateEnd && dateStart > dateEnd) {
+          setFormError(t('manager.dateRangeInvalid'));
+          return;
+        }
         setSaving(true);
         try {
           const executor = {
             name: draft.name.trim(),
             startTime: draft.startTime,
             endTime: draft.endTime,
+            // Empty means unbounded on that side (and clears the bound on update).
+            ...(dateStart ? { dateStart } : {}),
+            ...(dateEnd ? { dateEnd } : {}),
             timezone: draft.timezone.trim() || 'Asia/Shanghai',
             defaultOverflowPolicy: draft.defaultOverflowPolicy,
             enabled: draft.enabled,
@@ -1271,6 +1332,8 @@ window.__ModuleLoader__.load({
                               name: executor.name,
                               startTime: executor.startTime,
                               endTime: executor.endTime,
+                              dateStart: executor.dateStart ?? '',
+                              dateEnd: executor.dateEnd ?? '',
                               timezone: executor.timezone,
                               defaultOverflowPolicy: executor.defaultOverflowPolicy,
                               enabled: executor.enabled,
@@ -1339,6 +1402,23 @@ window.__ModuleLoader__.load({
                       }),
                     ),
                     h('div', { className: 'twr-hint' }, t('wheel.hint')),
+                    h(
+                      'div',
+                      { className: 'twr-form-row' },
+                      h(Field, {
+                        label: t('manager.dateStart'),
+                        type: 'date',
+                        value: draft.dateStart ?? '',
+                        onChange: (value) => setDraft({ ...draft, dateStart: value }),
+                      }),
+                      h(Field, {
+                        label: t('manager.dateEnd'),
+                        type: 'date',
+                        value: draft.dateEnd ?? '',
+                        onChange: (value) => setDraft({ ...draft, dateEnd: value }),
+                      }),
+                    ),
+                    h('div', { className: 'twr-hint' }, t('manager.dateRangeHint')),
                     h(
                       'div',
                       { className: 'twr-form-row' },
@@ -1423,14 +1503,14 @@ window.__ModuleLoader__.load({
     }
 
     function Field(props) {
-      const { label, value, onChange, placeholder, width } = props;
+      const { label, value, onChange, placeholder, width, type } = props;
       return h(
         'label',
         { className: 'twr-field' },
         h('span', { className: 'twr-field-label' }, label),
         h('input', {
           className: 'twr-input',
-          type: 'text',
+          type: type ?? 'text',
           value,
           placeholder,
           autoComplete: 'off',

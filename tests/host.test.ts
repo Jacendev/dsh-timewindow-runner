@@ -186,6 +186,8 @@ interface HarnessOptions {
     name: string;
     startTime: string;
     endTime: string;
+    dateStart?: string;
+    dateEnd?: string;
     timezone?: string;
     defaultOverflowPolicy?: 'pause' | 'continue';
   }>;
@@ -831,6 +833,171 @@ describe('fixed regressions', () => {
     assert.equal(await waitForTaskStatus(h, 'CANCELLED'), true, 'clearing the Goal must cancel its task');
     const finished = (await h.call('tasks', { includeFinished: true })).payload.value;
     assert.equal(finished[0]?.status, 'CANCELLED');
+    await h.close();
+  });
+});
+
+describe('date ranges', () => {
+  const rangedNoon = (policy: 'pause' | 'continue') => [
+    {
+      name: '日期午间档',
+      startTime: '12:00',
+      endTime: '14:00',
+      timezone: 'Asia/Shanghai',
+      defaultOverflowPolicy: policy,
+      dateStart: '2026-12-01',
+      dateEnd: '2026-12-05',
+    },
+  ];
+
+  it('queues a prompt before the range and dispatches it when the range opens', async () => {
+    const h = await harness({ now: '2026-11-30T13:00:00+08:00', executors: rangedNoon('pause') });
+    await h.call('select', { sessionId: h.agent.id, executorId: 'tw-1', overflowPolicy: 'pause' });
+    // 13:00 is inside the daily window, but 2026-11-30 is before the range.
+    const outcome = (await preStep(h, userMessage('m-before', '范围外任务'))) as { delegated: boolean };
+    assert.equal(outcome.delegated, false);
+    const queued = (await h.call('tasks')).payload.value[0];
+    assert.equal(queued.status, 'QUEUED_WAITING');
+    assert.equal(queued.nextRunAt, Date.parse('2026-12-01T12:00:00+08:00'));
+
+    h.clock.set('2026-12-01T12:00:00+08:00');
+    h.ctx.intervals[0]?.callback();
+    assert.equal(await waitForCondition(() => h.agent.followups.length === 1), true, 'dispatched at the range opening');
+    assert.equal(followupText(h.agent.followups[0]), '范围外任务');
+    await h.close();
+  });
+
+  it('parks a pause task past the range end and never auto-resumes it', async () => {
+    const h = await harness({ now: '2026-12-05T13:00:00+08:00', executors: rangedNoon('pause') });
+    await h.call('select', { sessionId: h.agent.id, executorId: 'tw-1', overflowPolicy: 'pause' });
+    const tool = h.tools[0] as { execute(args: unknown, exec: unknown): Promise<{ taskId?: string }> };
+    const queued = await tool.execute({ action: 'queue', prompt: '跨范围任务' }, { agent: h.agent });
+    assert.ok(queued.taskId);
+    assert.equal(h.agent.followups.length, 1);
+    const first = (await preStep(h, h.agent.followups[0])) as { delegated: boolean };
+    assert.equal(first.delegated, true, 'the first step started inside the range');
+
+    // The daily time is inside the window again, but the date range has passed.
+    h.clock.set('2026-12-06T12:00:00+08:00');
+    const gated = (await preStep(h, userMessage('steer-range', '补充要求'), 2)) as { delegated: boolean };
+    assert.equal(gated.delegated, false, 'the checkpoint parks the task past dateEnd');
+    const paused = (await h.call('tasks')).payload.value.find((task: { id: string }) => task.id === queued.taskId);
+    assert.equal(paused?.status, 'PAUSED_OUT_OF_WINDOW');
+    assert.match(paused?.lastError ?? '', /日期范围/);
+    assert.equal(paused?.nextRunAt, null, 'no automatic resume is scheduled past the range');
+
+    h.agent.status = 'idle';
+    h.clock.set('2026-12-07T12:00:00+08:00');
+    h.ctx.intervals[0]?.callback();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(h.agent.followups.length, 1, 'the task stays stopped until a human intervenes');
+
+    // Manual run-now is that intervention: continuation plus the held steering.
+    const resumed = await h.call('run-now', { taskId: queued.taskId });
+    assert.equal(resumed.payload.ok, true, JSON.stringify(resumed.payload));
+    assert.equal(h.agent.followups.length, 3, 'continuation and held steering are delivered');
+    assert.equal(followupText(h.agent.followups[2]), '补充要求');
+    await h.close();
+  });
+
+  it('lets a continue task finish past the range end', async () => {
+    const h = await harness({ now: '2026-12-05T13:00:00+08:00', executors: rangedNoon('continue') });
+    await h.call('select', { sessionId: h.agent.id, executorId: 'tw-1', overflowPolicy: 'continue' });
+    const tool = h.tools[0] as { execute(args: unknown, exec: unknown): Promise<{ taskId?: string }> };
+    const queued = await tool.execute({ action: 'queue', prompt: '跑完任务' }, { agent: h.agent });
+    assert.ok(queued.taskId);
+    assert.equal(h.agent.followups.length, 1);
+    const first = (await preStep(h, h.agent.followups[0])) as { delegated: boolean };
+    assert.equal(first.delegated, true);
+
+    h.clock.set('2026-12-06T12:00:00+08:00');
+    const second = (await preStep(h, userMessage('steer-cont', '继续'), 2)) as { delegated: boolean };
+    assert.equal(second.delegated, true, 'continue runs to the end, past the date range');
+    const running = (await h.call('tasks')).payload.value.find((task: { id: string }) => task.id === queued.taskId);
+    assert.equal(running?.status, 'RUNNING');
+    await h.close();
+  });
+
+  it('creates and updates ranged executors through the agent tool', async () => {
+    const h = await harness();
+    const tool = h.tools[0] as {
+      execute(args: unknown, exec: unknown): Promise<{ summary: string; executorId?: string }>;
+    };
+    const created = await tool.execute(
+      {
+        action: 'create_executor',
+        name: '日期档',
+        start_time: '12:00',
+        end_time: '14:00',
+        timezone: 'Asia/Shanghai',
+        start_date: '2026-12-01',
+        end_date: '2026-12-05',
+      },
+      { agent: h.agent },
+    );
+    assert.match(created.summary, /2026-12-01 至 2026-12-05/);
+    const id = created.executorId;
+    assert.ok(id);
+    const executorOf = async () =>
+      (await h.call('state')).payload.value.status.executors.find((entry: { id: string }) => entry.id === id);
+    assert.equal((await executorOf()).dateStart, '2026-12-01');
+    assert.equal((await executorOf()).dateEnd, '2026-12-05');
+
+    // Omitting the dates on update keeps them; "" clears only that bound.
+    await tool.execute({ action: 'update_executor', executor_id: id, name: '日期档改名' }, { agent: h.agent });
+    assert.equal((await executorOf()).dateStart, '2026-12-01', 'omitted start_date is kept on update');
+    assert.equal((await executorOf()).dateEnd, '2026-12-05', 'omitted end_date is kept on update');
+    await tool.execute({ action: 'update_executor', executor_id: id, end_date: '' }, { agent: h.agent });
+    assert.equal((await executorOf()).dateStart, '2026-12-01');
+    assert.equal((await executorOf()).dateEnd, undefined, 'empty end_date clears the bound');
+
+    await assert.rejects(
+      () =>
+        tool.execute(
+          {
+            action: 'create_executor',
+            name: '倒置档',
+            start_time: '12:00',
+            end_time: '14:00',
+            timezone: 'Asia/Shanghai',
+            start_date: '2026-12-05',
+            end_date: '2026-12-01',
+          },
+          { agent: h.agent },
+        ),
+      /开始日期不能晚于结束日期/,
+    );
+    await h.close();
+  });
+
+  it('parks a Goal armed before the range and resumes it when the range opens', async () => {
+    const view = { id: 'g-range', revision: 1, objective: '范围外 Goal', phase: 'active', maxGoalRounds: 5 };
+    const calls = { pause: 0 };
+    const h = await harness({
+      // Inside the daily time, before the first in-range date.
+      now: '2026-11-30T13:00:00+08:00',
+      executors: rangedNoon('pause'),
+      goals: {
+        get: () => view,
+        create: () => {
+          throw new Error('create must not be called for an armed Goal');
+        },
+        pause: () => {
+          calls.pause += 1;
+          return { ...view, phase: 'paused' };
+        },
+        resume: () => view,
+      },
+    });
+    await h.call('select', { sessionId: h.agent.id, executorId: 'tw-1', overflowPolicy: 'pause' });
+    await h.ctx.emit('goal/changed', { agent: h.agent, change: { operation: 'create', goal: view } });
+    assert.equal(await waitForTaskStatus(h, 'QUEUED_WAITING'), true, 'the Goal is parked before the range');
+    assert.equal(calls.pause, 1, 'the Goal service is paused so no round starts');
+
+    h.agent.status = 'idle';
+    h.clock.set('2026-12-01T12:00:00+08:00');
+    h.ctx.intervals[0]?.callback();
+    assert.equal(await waitForCondition(() => h.agent.followups.length === 1), true, 'resumed when the range opens');
     await h.close();
   });
 });

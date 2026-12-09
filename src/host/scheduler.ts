@@ -19,6 +19,15 @@ export const MAX_DISPATCH_FAILURES = 3;
 export const DEFAULT_DISPATCH_TIMEOUT_MS = 30_000;
 
 /**
+ * Upper bound for the one-shot boundary timer. A date range can open months
+ * away — far past Node's `setTimeout` ceiling (~24.9 days), where the delay
+ * would overflow to 1ms and spin. The periodic tick re-aims the timer on
+ * every pass, so a clamped timer still lands exactly on the boundary when
+ * the opening comes within range.
+ */
+export const MAX_BOUNDARY_DELAY_MS = 15 * 60_000;
+
+/**
  * Race a dispatch against a timeout. On timeout the attempt counts as a
  * dispatch failure (the caller parks/fails the task through the usual budget);
  * a late-settling dispatch is ignored — note it may still deliver its message,
@@ -120,7 +129,12 @@ export function selectDispatchable(
   return decisions;
 }
 
-/** When the next waiting task becomes dispatchable, or null when none waits. */
+/**
+ * When the next waiting task becomes dispatchable, or null when none waits
+ * or none ever opens again (its executor's date range has passed). Date-range
+ * aware: an expired range yields no candidate instead of tomorrow's daily
+ * opening, so the boundary timer is not aimed at a window that cannot open.
+ */
 export function nextDispatchAt(
   tasks: readonly QueuedTask[],
   executors: readonly TimeWindowExecutor[],
@@ -136,7 +150,11 @@ export function nextDispatchAt(
     if (!bounds) continue;
     const candidate = canDispatchNow(now, executor, { policy: task.overflowPolicy })
       ? now
-      : getNextWindowStart(now, bounds.startMin, bounds.endMin, executor.timezone);
+      : getNextWindowStart(now, bounds.startMin, bounds.endMin, executor.timezone, {
+          dateStart: executor.dateStart,
+          dateEnd: executor.dateEnd,
+        });
+    if (candidate === null) continue;
     if (earliest === null || candidate < earliest) earliest = candidate;
   }
   return earliest;
@@ -238,9 +256,11 @@ export function requeue(task: QueuedTask, now: number, reason?: string): QueuedT
  * Restart recovery (§4.3.4): a `RUNNING` row cannot still be running, because
  * the process that owned it is gone.
  *
- * - inside the window, or policy `continue`: back to the front of the queue so
- *   the next tick re-dispatches it;
- * - outside the window under policy `pause`: parked until the window reopens.
+ * - inside the window (date range included), or policy `continue`: back to
+ *   the front of the queue so the next tick re-dispatches it;
+ * - outside the window under policy `pause`: parked until the window reopens
+ *   — forever when the executor's date range has passed, until a human
+ *   intervenes (run now, extend the range, or switch executor).
  */
 export function recoverAfterRestart(
   state: PersistedState,
@@ -393,7 +413,7 @@ export class Scheduler {
     this.#boundaryTimer = setTimeoutFn(() => {
       this.#boundaryTimer = null;
       void this.#tickSafely('boundary tick failed');
-    }, delay);
+    }, Math.min(delay, MAX_BOUNDARY_DELAY_MS));
   }
 
   #clearBoundaryTimer(): void {

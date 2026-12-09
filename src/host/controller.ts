@@ -23,16 +23,14 @@ import type {
 import { IMMEDIATE_EXECUTOR_ID } from '../shared/types.ts';
 import {
   canDispatchNow,
+  compareCalendarDates,
   describeWindow,
   executorPhase,
   formatTimeOfDay,
+  isValidCalendarDate,
   isValidTimeOfDay,
   isValidTimezone,
   parseTimeOfDay,
-  windowBounds,
-  isWithinWindow,
-  minutesOfDay,
-  getNextWindowStart,
 } from '../shared/timewindow.ts';
 import {
   DEFAULT_DISPATCH_TIMEOUT_MS,
@@ -173,6 +171,29 @@ export class RunnerController {
     if (input.name.trim().length > 60) throw new ValidationError('名称不能超过 60 个字符');
     if (!isValidTimeOfDay(input.startTime)) throw new ValidationError(`开始时间无效：${input.startTime}`);
     if (!isValidTimeOfDay(input.endTime)) throw new ValidationError(`结束时间无效：${input.endTime}`);
+    // Date-range bounds are optional (absent/empty = unbounded on that side);
+    // a bound that is present must be a real `YYYY-MM-DD` calendar date.
+    const dateStart = typeof input.dateStart === 'string' ? input.dateStart.trim() : input.dateStart;
+    const dateEnd = typeof input.dateEnd === 'string' ? input.dateEnd.trim() : input.dateEnd;
+    if (dateStart !== undefined && dateStart !== null && dateStart !== '') {
+      if (typeof dateStart !== 'string' || !isValidCalendarDate(dateStart)) {
+        throw new ValidationError(`开始日期无效：${String(input.dateStart)}（应为 YYYY-MM-DD）`);
+      }
+    }
+    if (dateEnd !== undefined && dateEnd !== null && dateEnd !== '') {
+      if (typeof dateEnd !== 'string' || !isValidCalendarDate(dateEnd)) {
+        throw new ValidationError(`结束日期无效：${String(input.dateEnd)}（应为 YYYY-MM-DD）`);
+      }
+    }
+    if (
+      typeof dateStart === 'string' &&
+      dateStart &&
+      typeof dateEnd === 'string' &&
+      dateEnd &&
+      compareCalendarDates(dateStart, dateEnd) > 0
+    ) {
+      throw new ValidationError('开始日期不能晚于结束日期');
+    }
     if (typeof input.timezone !== 'string' || !isValidTimezone(input.timezone)) {
       throw new ValidationError(`时区无效：${input.timezone}`);
     }
@@ -202,14 +223,25 @@ export class RunnerController {
     return minutes === null ? value : formatTimeOfDay(minutes);
   }
 
+  /** Trimmed `YYYY-MM-DD` bound, or undefined when the bound is absent/empty. */
+  #normalizeDate(value?: string): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+
   async createExecutor(input: ExecutorInput): Promise<TimeWindowExecutor> {
     this.validateExecutor(input);
     const now = this.#now();
+    const dateStart = this.#normalizeDate(input.dateStart);
+    const dateEnd = this.#normalizeDate(input.dateEnd);
     const created: TimeWindowExecutor = {
       id: input.id?.trim() || `tw-${Math.random().toString(36).slice(2, 10)}`,
       name: input.name.trim(),
       startTime: this.#normalizeTime(input.startTime),
       endTime: this.#normalizeTime(input.endTime),
+      ...(dateStart ? { dateStart } : {}),
+      ...(dateEnd ? { dateEnd } : {}),
       timezone: input.timezone || DEFAULT_TIMEZONE,
       defaultOverflowPolicy: input.defaultOverflowPolicy,
       enabled: input.enabled ?? true,
@@ -236,6 +268,13 @@ export class RunnerController {
       executor.name = input.name.trim();
       executor.startTime = this.#normalizeTime(input.startTime);
       executor.endTime = this.#normalizeTime(input.endTime);
+      // Update is a full replace: an absent/empty bound clears that side.
+      const dateStart = this.#normalizeDate(input.dateStart);
+      if (dateStart) executor.dateStart = dateStart;
+      else delete executor.dateStart;
+      const dateEnd = this.#normalizeDate(input.dateEnd);
+      if (dateEnd) executor.dateEnd = dateEnd;
+      else delete executor.dateEnd;
       executor.timezone = input.timezone || DEFAULT_TIMEZONE;
       executor.defaultOverflowPolicy = input.defaultOverflowPolicy;
       executor.enabled = input.enabled ?? executor.enabled;
@@ -358,7 +397,7 @@ export class RunnerController {
     ).map((task) => {
       const executor = byId.get(task.executorId);
       const waiting = isWaitingTask(task);
-      const nextRunAt = waiting && executor ? this.#nextRunFor(task, executor, now) : null;
+      const nextRunAt = waiting && executor ? this.#nextRunFor(executor, now) : null;
       return {
         id: task.id,
         sessionId: task.sessionId,
@@ -387,12 +426,17 @@ export class RunnerController {
     });
   }
 
-  #nextRunFor(task: QueuedTask, executor: TimeWindowExecutor, now: number): number | null {
+  /**
+   * When `executor` next opens (now when already open), or null when it
+   * never opens again — e.g. its date range has passed. Date-range aware via
+   * `executorPhase`, so an expired range reports "will not run automatically"
+   * instead of tomorrow's daily time.
+   */
+  #nextRunFor(executor: TimeWindowExecutor, now: number): number | null {
     if (!executor.enabled) return null;
-    const bounds = windowBounds(executor);
-    if (!bounds) return null;
-    if (isWithinWindow(minutesOfDay(now, executor.timezone), bounds.startMin, bounds.endMin)) return now;
-    return getNextWindowStart(now, bounds.startMin, bounds.endMin, executor.timezone);
+    const phase = executorPhase(now, executor);
+    if (!phase) return null;
+    return phase.open ? now : phase.nextOpenAt;
   }
 
   findTask(id: string): QueuedTask | undefined {
@@ -892,10 +936,9 @@ export class RunnerController {
   nextOpenFor(executorId: string, now: number = this.#now()): number | null {
     const executor = this.executor(executorId);
     if (!executor || !executor.enabled) return null;
-    const bounds = windowBounds(executor);
-    if (!bounds) return null;
-    if (isWithinWindow(minutesOfDay(now, executor.timezone), bounds.startMin, bounds.endMin)) return now;
-    return getNextWindowStart(now, bounds.startMin, bounds.endMin, executor.timezone);
+    const phase = executorPhase(now, executor);
+    if (!phase) return null;
+    return phase.open ? now : phase.nextOpenAt;
   }
 
   /** Human label such as "夜间错峰档 · 每日 18:00-09:00". */

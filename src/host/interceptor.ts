@@ -162,6 +162,14 @@ export function installInterceptor(deps: InterceptorDeps): () => void {
 
   function closeReason(executor: TimeWindowExecutor): string {
     const next = controller.nextOpenFor(executor.id, now());
+    // No next opening with a date end means the range itself has passed: the
+    // task stays parked until a human runs it, extends the range, or switches
+    // executor, instead of resuming at the next daily window.
+    if (next === null && executor.dateEnd) {
+      return language === 'zh'
+        ? `已超过「${executor.name}」的日期范围（截至 ${executor.dateEnd}），任务挂起，等待人工处理`
+        : `Past the “${executor.name}” date range (ended ${executor.dateEnd}); work is parked for manual handling`;
+    }
     const when = next === null ? '' : new Date(next).toLocaleString();
     return language === 'zh'
       ? `已离开「${executor.name}」时间窗口，任务挂起${when ? `，将于 ${when} 恢复` : ''}`

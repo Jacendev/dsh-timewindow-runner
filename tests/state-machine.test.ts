@@ -14,9 +14,11 @@ import { after, describe, it } from 'node:test';
 
 import { RunnerController } from '../src/host/controller.ts';
 import {
+  MAX_BOUNDARY_DELAY_MS,
   Scheduler,
   countByStatus,
   markDispatched,
+  nextDispatchAt,
   recoverAfterRestart,
   selectDispatchable,
   sortTasks,
@@ -826,7 +828,9 @@ describe('regression fixes', () => {
     // Let the immediate first tick settle and schedule its boundary timer.
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(timers.length, 1);
-    assert.equal(timers[0]?.delay, 8 * 60 * 60 * 1000);
+    // The 18:00 opening is 8h away, past the boundary-timer clamp; every poll
+    // re-aims it, so it is set to the exact opening once within the clamp.
+    assert.equal(timers[0]?.delay, MAX_BOUNDARY_DELAY_MS);
     h.clock.set('2026-12-08T18:00:00');
     timers[0]?.callback();
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -1090,5 +1094,247 @@ describe('regression fixes', () => {
     assert.ok(outcome.error);
     assert.equal(store.readFailed, true);
     await assert.rejects(() => store.update(() => true), /refusing to overwrite/);
+  });
+});
+
+describe('date ranges', () => {
+  const baseExecutor = {
+    name: '日期午间档',
+    startTime: '12:00',
+    endTime: '14:00',
+    timezone: SHANGHAI,
+    defaultOverflowPolicy: 'pause' as const,
+    enabled: true,
+  };
+
+  it('validates date bounds and rejects an inverted range', async () => {
+    const h = await harness();
+    assert.throws(
+      () => h.controller.validateExecutor({ ...baseExecutor, dateStart: '2026-2-01' }),
+      /开始日期无效/,
+    );
+    assert.throws(
+      () => h.controller.validateExecutor({ ...baseExecutor, dateStart: '2026-02-30' }),
+      /开始日期无效/,
+      'a nonexistent calendar date is rejected',
+    );
+    assert.throws(
+      () => h.controller.validateExecutor({ ...baseExecutor, dateEnd: '2026-13-01' }),
+      /结束日期无效/,
+    );
+    assert.throws(
+      () => h.controller.validateExecutor({ ...baseExecutor, dateStart: '2026-12-05', dateEnd: '2026-12-01' }),
+      /开始日期不能晚于结束日期/,
+    );
+    assert.doesNotThrow(
+      () => h.controller.validateExecutor({ ...baseExecutor, dateStart: '', dateEnd: '' }),
+      'empty bounds mean unbounded (daily)',
+    );
+    assert.doesNotThrow(() => h.controller.validateExecutor({ ...baseExecutor, dateStart: '2026-12-01' }));
+  });
+
+  it('persists date bounds on create and clears them on update when omitted', async () => {
+    const h = await harness();
+    const created = await h.controller.createExecutor({
+      ...baseExecutor,
+      dateStart: '2026-12-01',
+      dateEnd: '2026-12-05',
+    });
+    assert.equal(created.dateStart, '2026-12-01');
+    assert.equal(created.dateEnd, '2026-12-05');
+    assert.equal(h.store.state.executors.find((entry) => entry.id === created.id)?.dateStart, '2026-12-01');
+
+    const updated = await h.controller.updateExecutor({ ...baseExecutor, id: created.id, name: '改名午间档' });
+    assert.equal(updated.dateStart, undefined, 'omitted bounds clear on (full-replace) update');
+    assert.equal(updated.dateEnd, undefined);
+    assert.equal(h.store.state.executors.find((entry) => entry.id === created.id)?.dateStart, undefined);
+  });
+
+  it('keeps valid bounds on load and drops invalid ones', () => {
+    const state = normalizeState(
+      {
+        executors: [
+          {
+            id: 'e',
+            name: 'n',
+            startTime: '12:00',
+            endTime: '14:00',
+            timezone: SHANGHAI,
+            dateStart: '2026-13-01',
+            dateEnd: '2026-12-05',
+          },
+        ],
+        tasks: [],
+      },
+      1,
+    );
+    assert.equal(state.executors[0]?.dateStart, undefined, 'invalid bound degrades to unbounded');
+    assert.equal(state.executors[0]?.dateEnd, '2026-12-05');
+  });
+
+  it('queues before the range starts and dispatches when it opens', async () => {
+    const h = await harness();
+    const noon = await h.controller.createExecutor({ ...baseExecutor, dateStart: '2026-12-01', dateEnd: '2026-12-05' });
+
+    // Inside the daily time but before the first in-range date: queued.
+    h.clock.set('2026-11-30T13:00:00');
+    const task = await h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: noon.id, prompt: 'x' });
+    assert.equal(task?.status, 'QUEUED_WAITING');
+    assert.equal(h.dispatches.length, 0);
+    assert.equal(h.controller.status().nextRunAt, shanghai('2026-12-01T12:00:00'));
+    assert.equal(h.controller.status().tasks[0]?.nextRunAt, shanghai('2026-12-01T12:00:00'));
+    assert.equal(h.controller.executorViews().find((entry) => entry.id === noon.id)?.open, false);
+
+    assert.equal(await h.scheduler.tick(), 0);
+    h.clock.set('2026-12-01T12:00:00');
+    assert.equal(await h.scheduler.tick(), 1);
+    assert.equal(h.store.state.tasks[0]?.status, 'RUNNING');
+  });
+
+  it('never auto-resumes a pause task after the range ends, until the range is extended', async () => {
+    const h = await harness();
+    const noon = await h.controller.createExecutor({ ...baseExecutor, dateStart: '2026-12-01', dateEnd: '2026-12-05' });
+
+    h.clock.set('2026-12-05T13:00:00');
+    const task = await h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: noon.id, prompt: 'long' });
+    assert.equal(task?.status, 'RUNNING');
+    await h.controller.markTaskStarted(task!.id);
+    h.clock.set('2026-12-05T14:00:00');
+    await h.controller.pauseTask(task!.id, 'closed');
+    assert.equal(h.store.state.tasks[0]?.status, 'PAUSED_OUT_OF_WINDOW');
+
+    // The next daily window exists on the clock, but the date range has passed.
+    h.clock.set('2026-12-06T12:00:00');
+    assert.equal(await h.scheduler.tick(), 0);
+    assert.equal(h.dispatches.length, 1, 'no automatic dispatch past dateEnd');
+    const status = h.controller.status();
+    assert.equal(status.nextRunAt, null);
+    assert.equal(status.tasks[0]?.nextRunAt, null, 'the queue reports "will not run automatically"');
+    assert.equal(status.executors.find((entry) => entry.id === noon.id)?.nextOpenAt, null);
+
+    // Extending the range is the human intervention that resumes the task.
+    await h.controller.updateExecutor({ ...baseExecutor, id: noon.id, dateStart: '2026-12-01', dateEnd: '2026-12-07' });
+    h.clock.set('2026-12-06T12:30:00');
+    assert.equal(await h.scheduler.tick(), 1);
+    assert.equal(h.store.state.tasks[0]?.status, 'RUNNING');
+    assert.equal(h.store.state.tasks[0]?.dispatchMode, 'resume');
+  });
+
+  it('reports no next dispatch for an expired range', () => {
+    const executors = [
+      {
+        id: 'e',
+        name: 'n',
+        startTime: '12:00',
+        endTime: '14:00',
+        dateStart: '2026-12-01',
+        dateEnd: '2026-12-05',
+        timezone: SHANGHAI,
+        defaultOverflowPolicy: 'pause' as const,
+        enabled: true,
+        createdAt: 0,
+        updatedAt: 0,
+      },
+    ];
+    const tasks: QueuedTask[] = [
+      {
+        id: 'a',
+        sessionId: 's',
+        kind: 'chat',
+        executorId: 'e',
+        overflowPolicy: 'pause',
+        status: 'QUEUED_WAITING',
+        createdAt: 1,
+        chatPayload: { prompt: 'a' },
+      },
+    ];
+    assert.equal(nextDispatchAt(tasks, executors, shanghai('2026-11-30T13:00:00')), shanghai('2026-12-01T12:00:00'));
+    assert.equal(nextDispatchAt(tasks, executors, shanghai('2026-12-06T13:00:00')), null);
+    assert.equal(selectDispatchable(tasks, { now: shanghai('2026-12-06T13:00:00'), executors }).length, 0);
+  });
+
+  it('parks an interrupted pause task past the range, requeues a continue one', () => {
+    const makeState = (policy: 'pause' | 'continue') =>
+      normalizeState(
+        {
+          executors: [
+            {
+              id: 'e',
+              name: 'n',
+              startTime: '12:00',
+              endTime: '14:00',
+              timezone: SHANGHAI,
+              dateStart: '2026-12-01',
+              dateEnd: '2026-12-05',
+            },
+          ],
+          tasks: [
+            {
+              id: 't1',
+              sessionId: 's',
+              kind: 'chat',
+              executorId: 'e',
+              status: 'RUNNING',
+              overflowPolicy: policy,
+              chatPayload: { prompt: 'x' },
+              createdAt: 1,
+            },
+          ],
+        },
+        1,
+      );
+
+    const pausedState = makeState('pause');
+    const paused = recoverAfterRestart(pausedState, shanghai('2026-12-06T13:00:00'));
+    assert.equal(paused.paused.length, 1, 'pause + expired range stays parked for a human');
+    assert.equal(pausedState.tasks[0]?.status, 'PAUSED_OUT_OF_WINDOW');
+
+    const continuedState = makeState('continue');
+    const requeued = recoverAfterRestart(continuedState, shanghai('2026-12-06T13:00:00'));
+    assert.equal(requeued.requeued.length, 1, 'continue work is recovered like any interrupted run');
+    assert.equal(continuedState.tasks[0]?.status, 'QUEUED_WAITING');
+  });
+
+  it('clamps the boundary timer when the range opens months away', async () => {
+    const h = await harness();
+    const far = await h.controller.createExecutor({
+      ...baseExecutor,
+      dateStart: '2027-06-01',
+      dateEnd: '2027-06-05',
+    });
+    h.clock.set('2026-12-01T13:00:00');
+    await h.controller.submitTask({ sessionId: 's1', kind: 'chat', executorId: far.id, prompt: 'later' });
+    const timers: Array<{ callback: () => void; delay: number }> = [];
+    const scheduler = new Scheduler({
+      getState: () => h.store.state,
+      update: (mutator) => h.store.update(mutator),
+      now: () => h.clock.now,
+      dispatcher: {
+        dispatchChat: async (task) => {
+          h.dispatches.push({ ...task });
+        },
+        dispatchGoal: async (task) => {
+          h.dispatches.push({ ...task });
+        },
+      },
+      setInterval: () => ({}),
+      clearInterval: () => undefined,
+      setTimeout: (callback, delay) => {
+        const entry = { callback, delay };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimeout: () => undefined,
+    });
+    scheduler.start();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(timers.length, 1);
+    assert.equal(
+      timers[0]?.delay,
+      MAX_BOUNDARY_DELAY_MS,
+      'a delay past the setTimeout ceiling (~24.9 days) must be clamped, not overflow into a spin',
+    );
+    assert.ok((timers[0]?.delay ?? Infinity) <= MAX_BOUNDARY_DELAY_MS);
+    await scheduler.stop();
   });
 });

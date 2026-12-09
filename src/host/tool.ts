@@ -63,6 +63,16 @@ export function createTimeWindowTool(controller: RunnerController, language: 'zh
         name: { type: 'string', description: 'Executor name (create_executor, update_executor).' },
         start_time: { type: 'string', description: 'Window start HH:mm, e.g. 18:00.' },
         end_time: { type: 'string', description: 'Window end HH:mm, e.g. 09:00.' },
+        start_date: {
+          type: 'string',
+          description:
+            'First active date YYYY-MM-DD for create_executor/update_executor (inclusive, in the executor timezone). Omit for no lower bound; on update, omit to keep the existing bound and pass "" to clear it.',
+        },
+        end_date: {
+          type: 'string',
+          description:
+            'Last active date YYYY-MM-DD for create_executor/update_executor (inclusive). Omit for no upper bound (daily forever); on update, omit to keep the existing bound and pass "" to clear it.',
+        },
         timezone: { type: 'string', description: 'IANA timezone, e.g. Asia/Shanghai.' },
         enabled: { type: 'boolean', description: 'Whether the executor may dispatch.' },
       },
@@ -105,6 +115,8 @@ export function createTimeWindowTool(controller: RunnerController, language: 'zh
               name: executor.name,
               open: executor.open,
               nextOpenAt: executor.nextOpenAt,
+              dateStart: executor.dateStart ?? null,
+              dateEnd: executor.dateEnd ?? null,
               enabled: executor.enabled,
             })),
           };
@@ -144,6 +156,8 @@ export function createTimeWindowTool(controller: RunnerController, language: 'zh
               name: executor.name,
               startTime: executor.startTime,
               endTime: executor.endTime,
+              dateStart: executor.dateStart ?? null,
+              dateEnd: executor.dateEnd ?? null,
               timezone: executor.timezone,
               defaultOverflowPolicy: executor.defaultOverflowPolicy,
               enabled: executor.enabled,
@@ -207,6 +221,8 @@ export function createTimeWindowTool(controller: RunnerController, language: 'zh
             name: merged.name,
             startTime: merged.startTime,
             endTime: merged.endTime,
+            dateStart: merged.dateStart,
+            dateEnd: merged.dateEnd,
             timezone: merged.timezone,
             defaultOverflowPolicy: merged.defaultOverflowPolicy,
             enabled: merged.enabled,
@@ -252,15 +268,30 @@ export function createTimeWindowTool(controller: RunnerController, language: 'zh
     name: string;
     startTime: string;
     endTime: string;
+    dateStart?: string;
+    dateEnd?: string;
     timezone: string;
     defaultOverflowPolicy: OverflowPolicy;
     enabled: boolean;
   } {
     const policy = args.policy === 'continue' ? 'continue' : args.policy === 'pause' ? 'pause' : current?.defaultOverflowPolicy ?? 'pause';
+    // Date bounds are partial on update: omitted keeps the current bound, an
+    // explicit value replaces it, and "" clears it. On create, omitted/empty
+    // simply means unbounded on that side.
+    const resolveDateBound = (key: string, currentValue?: string): string | undefined => {
+      const raw = args[key];
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        return trimmed.length > 0 ? trimmed : undefined;
+      }
+      return currentValue;
+    };
     return {
       name: typeof args.name === 'string' && args.name.trim() ? args.name.trim() : current?.name ?? '新执行器',
       startTime: typeof args.start_time === 'string' ? args.start_time : current?.startTime ?? '18:00',
       endTime: typeof args.end_time === 'string' ? args.end_time : current?.endTime ?? '09:00',
+      dateStart: resolveDateBound('start_date', current?.dateStart),
+      dateEnd: resolveDateBound('end_date', current?.dateEnd),
       timezone: typeof args.timezone === 'string' ? args.timezone : current?.timezone ?? fallbackDefaultTimezone(fallback),
       defaultOverflowPolicy: policy,
       enabled: typeof args.enabled === 'boolean' ? args.enabled : current?.enabled ?? true,

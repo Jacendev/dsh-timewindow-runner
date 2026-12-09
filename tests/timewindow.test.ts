@@ -10,18 +10,24 @@ import { describe, it } from 'node:test';
 
 import {
   addDays,
+  calendarDateKey,
   canDispatchNow,
+  compareCalendarDates,
   describeWindow,
   executorPhase,
+  formatCalendarDate,
   formatTimeOfDay,
   getNextWindowStart,
   getWindowEnd,
   isAllDayWindow,
+  isDateInRange,
   isOvernightWindow,
+  isValidCalendarDate,
   isValidTimeOfDay,
   isValidTimezone,
   isWithinWindow,
   minutesOfDay,
+  parseCalendarDate,
   parseTimeOfDay,
   windowBounds,
   windowPhase,
@@ -299,5 +305,214 @@ describe('executor helpers', () => {
       true,
     );
     assert.equal(canDispatchNow(shanghai('2026-12-08T12:00:00'), executor({ enabled: false })), false);
+  });
+});
+
+describe('calendar dates', () => {
+  it('parses strict YYYY-MM-DD and rejects nonexistent dates', () => {
+    assert.deepEqual(parseCalendarDate('2026-12-01'), { year: 2026, month: 12, day: 1 });
+    assert.equal(isValidCalendarDate('2028-02-29'), true, '2028 is a leap year');
+    for (const bad of ['2026-02-29', '2026-02-30', '2026-13-01', '2026-1-01', '2026-12-1', '12/01/2026', '', '20261201']) {
+      assert.equal(parseCalendarDate(bad), null, `expected ${JSON.stringify(bad)} to be rejected`);
+      assert.equal(isValidCalendarDate(bad), false, bad);
+    }
+    assert.equal(isValidCalendarDate(' 2026-12-01 '), true, 'surrounding whitespace is trimmed');
+  });
+
+  it('formats, compares, and ranges dates inclusively', () => {
+    assert.equal(formatCalendarDate({ year: 2026, month: 1, day: 5 }), '2026-01-05');
+    assert.ok(compareCalendarDates('2026-12-01', '2026-12-05') < 0);
+    assert.equal(compareCalendarDates('2026-12-05', '2026-12-05'), 0);
+    assert.ok(compareCalendarDates('2027-01-01', '2026-12-31') > 0);
+
+    const range = { dateStart: '2026-12-01', dateEnd: '2026-12-05' };
+    assert.equal(isDateInRange('2026-11-30', range), false);
+    assert.equal(isDateInRange('2026-12-01', range), true, 'start is inclusive');
+    assert.equal(isDateInRange('2026-12-03', range), true);
+    assert.equal(isDateInRange('2026-12-05', range), true, 'end is inclusive');
+    assert.equal(isDateInRange('2026-12-06', range), false);
+    assert.equal(isDateInRange('2026-12-06', { dateStart: '2026-12-01' }), true, 'no end bound');
+    assert.equal(isDateInRange('2026-11-30', { dateEnd: '2026-12-05' }), true, 'no start bound');
+    assert.equal(isDateInRange('2026-12-03', { dateStart: '2026-12-05', dateEnd: '2026-12-01' }), false, 'inverted range is empty');
+    assert.equal(isDateInRange('2026-12-03', undefined), true, 'no range contains every date');
+  });
+
+  it('takes the calendar date in the executor timezone', () => {
+    const instant = Date.parse('2026-11-30T16:30:00Z'); // 2026-12-01 00:30 in Shanghai
+    assert.equal(calendarDateKey(instant, SHANGHAI), '2026-12-01');
+    assert.equal(calendarDateKey(instant, 'UTC'), '2026-11-30');
+  });
+});
+
+describe('date range: same-day window 12:00-14:00 within 2026-12-01..2026-12-05', () => {
+  const ranged = executor({
+    startTime: '12:00',
+    endTime: '14:00',
+    dateStart: '2026-12-01',
+    dateEnd: '2026-12-05',
+  });
+
+  it('stays closed before the range even inside the daily time', () => {
+    const phase = executorPhase(shanghai('2026-11-30T13:00:00'), ranged)!;
+    assert.equal(phase.open, false);
+    assert.equal(phase.nextOpenAt, shanghai('2026-12-01T12:00:00'));
+  });
+
+  it('opens inside the range and reports the next daily opening', () => {
+    const phase = executorPhase(shanghai('2026-12-03T13:00:00'), ranged)!;
+    assert.equal(phase.open, true);
+    assert.equal(phase.closesAt, shanghai('2026-12-03T14:00:00'));
+    assert.equal(phase.nextOpenAt, shanghai('2026-12-04T12:00:00'));
+  });
+
+  it('never opens again after the last in-range window', () => {
+    const last = executorPhase(shanghai('2026-12-05T13:00:00'), ranged)!;
+    assert.equal(last.open, true);
+    assert.equal(last.closesAt, shanghai('2026-12-05T14:00:00'));
+    assert.equal(last.nextOpenAt, null, 'no instance starts after dateEnd');
+
+    for (const wall of ['2026-12-05T14:00:00', '2026-12-06T13:00:00', '2027-01-03T13:00:00']) {
+      const phase = executorPhase(shanghai(wall), ranged)!;
+      assert.equal(phase.open, false, wall);
+      assert.equal(phase.nextOpenAt, null, wall);
+      assert.equal(phase.opensAt, null, wall);
+    }
+  });
+});
+
+describe('date range: overnight window 18:00-09:00 is anchored to its start date', () => {
+  const ranged = executor({ dateStart: '2026-12-01', dateEnd: '2026-12-05' });
+
+  it('does not count the morning of the instance that started before the range', () => {
+    const phase = executorPhase(shanghai('2026-12-01T02:00:00'), ranged)!;
+    assert.equal(phase.open, false, 'the running instance started on 2026-11-30');
+    assert.equal(phase.nextOpenAt, shanghai('2026-12-01T18:00:00'));
+  });
+
+  it('runs the instance that starts on dateEnd to its normal morning end', () => {
+    const evening = executorPhase(shanghai('2026-12-05T20:00:00'), ranged)!;
+    assert.equal(evening.open, true);
+    assert.equal(evening.closesAt, shanghai('2026-12-06T09:00:00'));
+    assert.equal(evening.nextOpenAt, null);
+
+    const morning = executorPhase(shanghai('2026-12-06T02:00:00'), ranged)!;
+    assert.equal(morning.open, true, 'still the instance that started on 2026-12-05');
+    assert.equal(morning.closesAt, shanghai('2026-12-06T09:00:00'));
+  });
+
+  it('is closed for good once that last instance ends', () => {
+    for (const wall of ['2026-12-06T10:00:00', '2026-12-06T20:00:00']) {
+      const phase = executorPhase(shanghai(wall), ranged)!;
+      assert.equal(phase.open, false, wall);
+      assert.equal(phase.nextOpenAt, null, wall);
+    }
+  });
+});
+
+describe('date range: all-day window and one-sided bounds', () => {
+  it('bounds an all-day window to whole calendar days', () => {
+    const ranged = executor({ startTime: '00:00', endTime: '00:00', dateStart: '2026-12-01', dateEnd: '2026-12-05' });
+    const before = executorPhase(shanghai('2026-11-30T10:00:00'), ranged)!;
+    assert.equal(before.open, false);
+    assert.equal(before.nextOpenAt, shanghai('2026-12-01T00:00:00'));
+
+    const inside = executorPhase(shanghai('2026-12-03T15:00:00'), ranged)!;
+    assert.equal(inside.open, true);
+    assert.equal(inside.closesAt, shanghai('2026-12-06T00:00:00'), 'closes at the midnight after dateEnd');
+    assert.equal(inside.nextOpenAt, null);
+
+    const after = executorPhase(shanghai('2026-12-06T00:00:00'), ranged)!;
+    assert.equal(after.open, false);
+    assert.equal(after.nextOpenAt, null);
+  });
+
+  it('supports a start-only bound (daily from that date on)', () => {
+    const ranged = executor({ startTime: '12:00', endTime: '14:00', dateStart: '2026-12-03' });
+    assert.equal(executorPhase(shanghai('2026-11-30T13:00:00'), ranged)!.nextOpenAt, shanghai('2026-12-03T12:00:00'));
+    const later = executorPhase(shanghai('2026-12-20T13:00:00'), ranged)!;
+    assert.equal(later.open, true);
+    assert.equal(later.nextOpenAt, shanghai('2026-12-21T12:00:00'), 'unbounded future keeps repeating daily');
+  });
+
+  it('supports an end-only bound (daily until that date)', () => {
+    const ranged = executor({ startTime: '12:00', endTime: '14:00', dateEnd: '2026-12-05' });
+    assert.equal(executorPhase(shanghai('2026-01-15T13:00:00'), ranged)!.open, true, 'no lower bound');
+    const last = executorPhase(shanghai('2026-12-05T13:00:00'), ranged)!;
+    assert.equal(last.nextOpenAt, null);
+    assert.equal(executorPhase(shanghai('2026-12-06T13:00:00'), ranged)!.open, false);
+  });
+
+  it('never opens for an inverted range', () => {
+    const ranged = executor({ startTime: '12:00', endTime: '14:00', dateStart: '2026-12-05', dateEnd: '2026-12-01' });
+    const phase = executorPhase(shanghai('2026-12-03T13:00:00'), ranged)!;
+    assert.equal(phase.open, false);
+    assert.equal(phase.nextOpenAt, null);
+  });
+
+  it('never opens for an inverted all-day range', () => {
+    const ranged = executor({ startTime: '00:00', endTime: '00:00', dateStart: '2026-12-05', dateEnd: '2026-12-01' });
+    const phase = executorPhase(shanghai('2026-12-03T10:00:00'), ranged)!;
+    assert.equal(phase.open, false);
+    assert.equal(phase.opensAt, null, 'must not promise an opening on dateStart that the range excludes');
+    assert.equal(phase.nextOpenAt, null);
+  });
+
+  it('keeps the local opening across a DST jump at the range start', () => {
+    // America/New_York springs forward on 2026-03-08 (02:00 EST -> 03:00 EDT).
+    const ranged = executor({
+      startTime: '18:00',
+      endTime: '09:00',
+      timezone: 'America/New_York',
+      dateStart: '2026-03-08',
+    });
+    // 01:00 EST on Mar 8: the running instance started Mar 7, before the range.
+    const morning = executorPhase(Date.parse('2026-03-08T06:00:00Z'), ranged)!;
+    assert.equal(morning.open, false);
+    assert.equal(morning.nextOpenAt, Date.parse('2026-03-08T18:00:00-04:00'), 'opens 18:00 local on the start date');
+    // That evening the window is open and closes the next morning local time.
+    const evening = executorPhase(Date.parse('2026-03-08T23:00:00-04:00'), ranged)!;
+    assert.equal(evening.open, true);
+    assert.equal(evening.closesAt, Date.parse('2026-03-09T09:00:00-04:00'));
+  });
+});
+
+describe('date range: dispatch gate and overflow policy', () => {
+  const ranged = executor({ startTime: '12:00', endTime: '14:00', dateStart: '2026-12-01', dateEnd: '2026-12-05' });
+
+  it('gates fresh dispatch on the date range', () => {
+    assert.equal(canDispatchNow(shanghai('2026-11-30T13:00:00'), ranged), false, 'before the range');
+    assert.equal(canDispatchNow(shanghai('2026-12-03T13:00:00'), ranged), true, 'inside the range');
+    assert.equal(canDispatchNow(shanghai('2026-12-06T13:00:00'), ranged), false, 'after the range');
+  });
+
+  it('lets a started continue task finish past the range end, but not a pause task', () => {
+    const afterEnd = shanghai('2026-12-06T13:00:00');
+    assert.equal(canDispatchNow(afterEnd, ranged, { policy: 'continue' }), false, 'fresh dispatch is still gated');
+    assert.equal(canDispatchNow(afterEnd, ranged, { policy: 'continue', alreadyRunning: true }), true);
+    assert.equal(canDispatchNow(afterEnd, ranged, { policy: 'pause', alreadyRunning: true }), false);
+  });
+
+  it('threads the range through getNextWindowStart / getWindowEnd', () => {
+    const range = { dateStart: '2026-12-01', dateEnd: '2026-12-05' };
+    assert.equal(getWindowEnd(shanghai('2026-12-05T20:00:00'), 1080, 540, SHANGHAI, range), shanghai('2026-12-06T09:00:00'));
+    assert.equal(getNextWindowStart(shanghai('2026-12-06T10:00:00'), 1080, 540, SHANGHAI, range), null);
+    assert.equal(getWindowEnd(shanghai('2026-11-30T13:00:00'), 720, 840, SHANGHAI, range), null);
+    assert.equal(getNextWindowStart(shanghai('2026-11-30T13:00:00'), 720, 840, SHANGHAI, range), shanghai('2026-12-01T12:00:00'));
+  });
+
+  it('labels ranged schedules in both languages', () => {
+    const ranged = executor({ dateStart: '2026-12-01', dateEnd: '2026-12-05' });
+    assert.equal(describeWindow(ranged, 'zh'), '2026-12-01 至 2026-12-05 每日 18:00-09:00（跨午夜） · Asia/Shanghai');
+    assert.equal(describeWindow(ranged, 'en'), '2026-12-01 to 2026-12-05, daily 18:00-09:00 (overnight) · Asia/Shanghai');
+    assert.equal(
+      describeWindow(executor({ dateStart: '2026-12-01' }), 'zh'),
+      '自 2026-12-01 起 每日 18:00-09:00（跨午夜） · Asia/Shanghai',
+    );
+    assert.equal(
+      describeWindow(executor({ startTime: '00:00', endTime: '00:00', dateEnd: '2026-12-05' }), 'en'),
+      'until 2026-12-05, all day · Asia/Shanghai',
+    );
+    // Without a range the historical labels are unchanged.
+    assert.equal(describeWindow(executor(), 'zh'), '每日 18:00-09:00（跨午夜） · Asia/Shanghai');
   });
 });

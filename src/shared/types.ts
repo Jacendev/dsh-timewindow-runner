@@ -32,6 +32,18 @@ export interface TimeWindowExecutor {
   startTime: string;
   /** `HH:mm`, 24-hour, e.g. "09:00". Equal to startTime means all day. */
   endTime: string;
+  /**
+   * Optional absolute date range (`YYYY-MM-DD`, in `timezone`): the daily
+   * window only opens for window instances whose start date falls inside it.
+   * Absent means no bound on that side — the default is every day, forever.
+   * An overnight window is anchored to the date it starts on, so the instance
+   * starting on `dateEnd` runs to its normal end the next morning, and the
+   * instance that started the day before `dateStart` does not leak into the
+   * range's first morning.
+   */
+  dateStart?: string;
+  /** See {@link TimeWindowExecutor.dateStart}. */
+  dateEnd?: string;
   /** IANA zone the wall-clock times are read in. */
   timezone: string;
   /** Policy applied to new tasks unless the submission overrides it. */
@@ -124,9 +136,12 @@ export interface PersistedState {
  * ------------------------------------------------------------------ */
 
 export interface ExecutorView extends TimeWindowExecutor {
-  /** True when the executor's window contains "now". */
+  /** True when the executor's window contains "now" (date range included). */
   open: boolean;
-  /** Epoch ms of the next window opening, or null for an all-day window. */
+  /**
+   * Epoch ms of the next window opening, or null when the window never opens
+   * again (an all-day window, or a date range that has passed).
+   */
   nextOpenAt: number | null;
   /** Epoch ms when the currently open window closes, or null. */
   closesAt: number | null;
@@ -198,6 +213,13 @@ export interface ExecutorInput {
   name: string;
   startTime: string;
   endTime: string;
+  /**
+   * Optional `YYYY-MM-DD` bounds of the active date range. Empty/absent means
+   * unbounded on that side (the executor repeats daily). Controllers treat an
+   * absent bound on update as "clear that bound".
+   */
+  dateStart?: string;
+  dateEnd?: string;
   timezone: string;
   defaultOverflowPolicy: OverflowPolicy;
   enabled: boolean;
