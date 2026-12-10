@@ -8,8 +8,9 @@
  * - expose the RPC route for the Web half and the `timewindow` agent tool.
  *
  * No Harness package is imported: services come from the Cordis context and
- * messages are plain JSON, so the bundle installs and runs without a build step
- * or a dependency graph of its own.
+ * messages are plain JSON. `tsc` compiles this tree to `dist/` (committed to
+ * the repo, rebuilt by `npm test`) because Node refuses type stripping for
+ * files under the profile's `node_modules`, where an installed bundle lives.
  */
 
 import { createUserMessage, continuationMessage, normalizeStoredMessage } from '../shared/messages.ts';

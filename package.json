@@ -24,7 +24,7 @@
   },
   "files": [
     "index.js",
-    "src/**/*.ts",
+    "dist/**/*.js",
     "src/web/client.js",
     "cordis.patch.yml",
     "locale/*.json",
@@ -34,7 +34,8 @@
     "README.zh.md"
   ],
   "scripts": {
-    "test": "node --test",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "npm run build && node --test",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json"
   },
   "devDependencies": {

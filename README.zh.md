@@ -42,6 +42,8 @@ plugin_manager install_bundle https://github.com/Jacendev/dsh-timewindow-runner
 
 插件管理器接受托管仓库 URL（如上）、`github:Jacendev/dsh-timewindow-runner` 简写、npm 包名、tarball，以及绝对路径。相对路径与 `~/` 形式会被拒绝；用本地克隆开发时请传绝对路径。
 
+Host 模块是 `src/` 下的 TypeScript，经 `tsc` 编译为 `dist/` 下的纯 JavaScript，而编译产物已提交进本仓库，因此按上方式从 URL 安装无需构建、也无需构建授权。（使用编译后的入口是必需的：安装后的 bundle 位于 profile 的 `node_modules` 下，Node 会拒绝剥离 `.ts` 文件中的类型，直接加载源码会以 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` 失败。）Web 端是纯浏览器模块。
+
 ## 配置
 
 ```yaml
@@ -70,7 +72,8 @@ plugin_manager install_bundle https://github.com/Jacendev/dsh-timewindow-runner
 ## 开发
 
 ```sh
-node --test            # 141 个单元与集成测试
+npm test               # 先重新构建 dist/，再运行单元与集成测试
+npm run build          # tsc -p tsconfig.build.json：将 src/**/*.ts 编译到 dist/**/*.js
 npm run typecheck      # 对 src/ 做 tsc --noEmit（先执行 `npm install` 安装开发工具）
 ```
 
@@ -79,7 +82,7 @@ npm run typecheck      # 对 src/ 做 tsc --noEmit（先执行 `npm install` 安
 - `tests/host.test.ts`：用模拟的 Harness context 加载真实插件，覆盖拦截、调度、RPC、工具、Goal 重启恢复与手动立即执行。
 - `tests/client.test.ts`：在 VM 中评估浏览器端 store，校验按会话的刷新顺序。
 
-源码使用可擦除的 TypeScript（Node 类型擦除直接运行），Web 端是纯浏览器模块，无需构建。
+`tsconfig.json` 服务于编辑器与 `npm run typecheck`（`noEmit`、`erasableSyntaxOnly`）；`tsconfig.build.json` 负责产出 `dist/`，并把相对导入的 `.ts` 后缀改写为 `.js`。改动 `src/` 时请把 `dist/` 一并提交——它就是交付的 Host 运行时（`npm test` 会先重新构建，过期的副本会以 diff 形式暴露）。测试直接导入 `src/` 中的 TypeScript 源码（`node_modules` 之外类型剥离可用），唯独 Host 集成测试通过真实包入口加载，因此会实际走到 `dist/`。
 
 ## 许可
 

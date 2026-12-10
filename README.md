@@ -37,7 +37,7 @@ Interception happens at `agent/pre-step`, the only supported place where a step 
 
 ## Install
 
-The bundle is a source directory; no build step is involved (the Host modules are TypeScript executed through Node's type stripping, the Web half is a plain browser module).
+The Host modules are TypeScript in `src/`, compiled to plain JavaScript in `dist/` by `tsc` — and the compiled output is committed to this repository, so installing from the URL above needs no build step and no build permission. (The compiled entry matters: an installed bundle lives under the profile's `node_modules`, where Node refuses to strip types from `.ts` files, so loading the sources directly fails with `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`.) The Web half is a plain browser module.
 
 Install it from the repository:
 
@@ -85,13 +85,14 @@ The patch row accepts:
 ## Development
 
 ```sh
-node --test            # 141 unit and integration tests
+npm test               # rebuilds dist/ from src/, then runs the unit and integration tests
+npm run build          # tsc -p tsconfig.build.json: compile src/**/*.ts to dist/**/*.js
 npm run typecheck      # tsc --noEmit over src/ (after `npm install` for the dev tools)
 ```
 
 `tests/timewindow.test.ts` covers interval boundaries, overnight windows, exact next-start timestamps, DST changes, and date-range phases. `tests/state-machine.test.ts` covers queueing, dispatch, checkpoint pause, date-range expiry and recovery, store durability, the dispatch-failure budget, and goal bookkeeping. `tests/host.test.ts` loads the real plugin against a fake Harness context and exercises interception, scheduling, RPC, the tool, goal re-arming, and the manual-run bypass. `tests/client.test.ts` evaluates the browser store in a VM and checks per-session refresh ordering.
 
-`tsconfig.json` serves editors and `npm run typecheck` (`noEmit`, `erasableSyntaxOnly`): the runtime relies on Node's type stripping, so source files stay erasable and no build output is shipped.
+`tsconfig.json` serves editors and `npm run typecheck` (`noEmit`, `erasableSyntaxOnly`); `tsconfig.build.json` emits `dist/` with relative `.ts` imports rewritten to `.js`. Commit `dist/` together with any `src/` change — it is the shipped Host runtime (`npm test` rebuilds it, so a stale copy shows up as a diff). Tests import the TypeScript sources in `src/` directly (type stripping works outside `node_modules`), except the host integration test, which loads the real package entry and therefore exercises `dist/`.
 
 ## License
 

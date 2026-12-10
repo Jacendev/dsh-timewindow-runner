@@ -9,8 +9,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 
-// The package entry is a thin JavaScript re-export of the TypeScript host
-// half; TypeScript cannot infer types through it without a declaration file.
+// The package entry is a thin JavaScript re-export of the compiled host
+// half in `dist/`; TypeScript cannot infer types through it without a declaration file.
 // @ts-expect-error -- the JS entry has no declaration file
 import { apply, inject } from '../index.js';
 import { RunnerController } from '../src/host/controller.ts';
