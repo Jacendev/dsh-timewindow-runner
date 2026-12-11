@@ -1,0 +1,64 @@
+<svg width="960" height="640" viewBox="0 0 960 640" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Schematic preview of the Time window runner plugin detail page">
+  <!-- Schematic mockup of the plugin detail page for the README.
+       Example copy only: no account, path, session, or prompt data.
+       Rendered to detail-page.png for the README; edit this SVG to update it. -->
+  <rect width="960" height="640" fill="#F6F7FC" />
+  <rect x="24" y="24" width="912" height="592" rx="20" fill="#FFFFFF" stroke="#DDE3F5" stroke-width="2" />
+
+  <!-- Top bar -->
+  <circle cx="56" cy="50" r="6" fill="#D5DCFB" />
+  <circle cx="78" cy="50" r="6" fill="#D5DCFB" />
+  <circle cx="100" cy="50" r="6" fill="#D5DCFB" />
+  <text x="124" y="55" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="600" fill="#5B6590">Plugin details</text>
+  <rect x="760" y="36" width="152" height="28" rx="14" fill="#EEF1FF" />
+  <text x="836" y="54" text-anchor="middle" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="12" font-weight="600" fill="#4D6BFE">Schematic preview</text>
+  <path d="M24 76H936" stroke="#E7EBFA" stroke-width="2" />
+
+  <!-- Header: icon, title, package, enable toggle -->
+  <rect x="56" y="100" width="72" height="72" rx="16" fill="#EEF1FF" />
+  <g transform="translate(64 108) scale(1.55)">
+    <circle cx="18" cy="18" r="10.4" stroke="#C3CDFB" stroke-width="3.2" />
+    <path d="M18 7.6 A10.4 10.4 0 1 1 14.5 27.76" stroke="#4D6BFE" stroke-width="3.2" stroke-linecap="round" />
+    <path d="M18 18V12.6" stroke="#1F2B5B" stroke-width="2.2" stroke-linecap="round" />
+    <circle cx="18" cy="18" r="1.9" fill="#1F2B5B" />
+  </g>
+  <text x="148" y="132" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="27" font-weight="700" fill="#1F2B5B">Time window runner</text>
+  <text x="148" y="158" font-family="DejaVu Sans Mono, monospace" font-size="13" fill="#7A84AD">@local/dsh-timewindow-runner · v0.1.0</text>
+  <text x="788" y="141" text-anchor="end" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="14" fill="#34406E">Enabled</text>
+  <rect x="800" y="118" width="76" height="36" rx="18" fill="#4D6BFE" />
+  <circle cx="858" cy="136" r="14" fill="#FFFFFF" />
+
+  <!-- Description (excerpt of locale/en.json meta.description) -->
+  <text x="56" y="208" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="16" fill="#3D4666">Runs work only inside the time windows you define. Pick a window executor in the composer,</text>
+  <text x="56" y="234" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="16" fill="#3D4666">then submit as usual: outside its window the prompt or Goal is stored without any model</text>
+  <text x="56" y="260" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="16" fill="#3D4666">request, and the queued task starts when the window opens.</text>
+
+  <!-- Feature image shown on the detail page (docs/preview.svg, scaled) -->
+  <text x="56" y="298" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="12" font-weight="700" letter-spacing="1.5" fill="#8A93B8">DETAIL PREVIEW</text>
+  <rect x="56" y="310" width="848" height="236" rx="16" fill="#FBFCFF" stroke="#DDE3F5" stroke-width="2" />
+  <g transform="translate(-2 193) scale(1.545)">
+    <rect x="48" y="88" width="184" height="124" rx="14" fill="#F5F7FF" stroke="#D5DCFB" stroke-width="2" />
+    <rect x="72" y="116" width="112" height="10" rx="5" fill="#C3CDFB" />
+    <rect x="72" y="140" width="136" height="10" rx="5" fill="#DDE3FC" />
+    <rect x="72" y="164" width="88" height="10" rx="5" fill="#DDE3FC" />
+    <circle cx="206" cy="106" r="12" fill="#4D6BFE" />
+    <path d="M206 99.5V106H210.5" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M250 150H276" stroke="#9AA6D8" stroke-width="3" stroke-linecap="round" stroke-dasharray="1 8" />
+    <path d="M270 143L280 150L270 157" stroke="#9AA6D8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+    <circle cx="320" cy="150" r="44" stroke="#D5DCFB" stroke-width="10" />
+    <path d="M320 106A44 44 0 0 1 361.9 173" stroke="#4D6BFE" stroke-width="10" stroke-linecap="round" />
+    <path d="M320 150V122" stroke="#1F2B5B" stroke-width="6" stroke-linecap="round" />
+    <circle cx="320" cy="150" r="6" fill="#1F2B5B" />
+    <path d="M376 150H400" stroke="#9AA6D8" stroke-width="3" stroke-linecap="round" stroke-dasharray="1 8" />
+    <path d="M394 143L404 150L394 157" stroke="#9AA6D8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+    <rect x="420" y="104" width="156" height="42" rx="14" fill="#4D6BFE" />
+    <rect x="444" y="120" width="108" height="10" rx="5" fill="#EAF0FF" />
+    <rect x="420" y="152" width="140" height="42" rx="14" fill="#EDF1FF" stroke="#D5DCFB" stroke-width="2" />
+    <rect x="444" y="168" width="96" height="10" rx="5" fill="#C3CDFB" />
+    <rect x="444" y="204" width="112" height="10" rx="5" fill="#DDE3FC" />
+  </g>
+
+  <!-- Privacy note -->
+  <circle cx="62" cy="580" r="4" fill="#4D6BFE" />
+  <text x="76" y="585" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="12.5" fill="#8A93B8">Schematic mockup with example copy only — no account, path, session, or prompt data.</text>
+</svg>

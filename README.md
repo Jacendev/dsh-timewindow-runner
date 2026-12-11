@@ -10,6 +10,12 @@ English | [中文](README.zh.md)
 - **Goal tasks**: a Goal armed outside the window is parked and resumed later instead of burning rounds at the wrong time.
 - **Durable**: `$DSH_HOME/timewindow-runner.json`, written atomically, recovered after a crash or restart.
 
+## Plugin detail page
+
+![Schematic preview of the Time window runner plugin detail page: title, description, enable toggle, and the preview illustration shown below the description](docs/detail-page.png)
+
+*Schematic rendering with example copy only — it shows no account, local path, session, or prompt data. The illustration framed in the mockup is the same `docs/preview.svg` used on the actual detail page.*
+
 ## Use
 
 1. In the composer tool row, open the clock chip and pick a time window executor (`立即执行` / `Run immediately` stays the default).
