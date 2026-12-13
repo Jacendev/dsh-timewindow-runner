@@ -61,15 +61,17 @@ interface ConnectionRequestLike {
 /**
  * The Connection service as either release exposes it.
  *
- * Both members are optional because one of them is always absent: 0.2.2-rc.5
- * ships `requestRejection()`, 0.3.0-rc.1 and later ship `admit()`. The plugin
- * supports both releases from one build, so it probes at call time.
+ * 0.2.2-rc.5 exposes both `requestRejection()` and `admit()`; 0.3.0-rc.1
+ * dropped `requestRejection()` and keeps `admit()`. The plugin tells the
+ * releases apart by `requestRejection()` rather than by a version number, so
+ * both members stay optional.
  *
- * Only `requestRejection()` is called: on 0.3 the route itself declares
- * `auth: 'required'`, so the web server admits the request before the handler
- * runs. `admit()` is not an alternative there — it resolves another service
- * (`connection.authentication`) that a third-party plugin would have to inject,
- * and calling it from the handler refuses perfectly valid requests.
+ * Only `requestRejection()` is ever called. Where it is absent (0.3.0-rc.1 and
+ * later) the route below declares `auth: 'required'`, so the web server admits
+ * the request before the handler runs and re-checking would be wrong: `admit()`
+ * resolves another service (`connection.authentication`) that a third-party
+ * plugin would have to inject, and calling it from the handler refuses valid
+ * requests.
  */
 export interface ConnectionLike {
   admit?(request: ConnectionRequestLike): ConnectionAdmissionLike | undefined;

@@ -54,9 +54,9 @@ Host 模块是 `src/` 下的 TypeScript，经 `tsc` 编译为 `dist/` 下的纯 
 
 同一份代码同时支持 **DSH 0.2.2-rc.5** 与 **0.3.0-rc.1 及之后的 0.3.x**（`package.json` 的 `engines.dsh` 声明为 `>=0.2.2-rc.5 <0.3.1-0`）。两版之间 DSH 改动了三处插件表面，插件在运行时按能力探测，而不是按版本分支：
 
-- **请求鉴权**：0.3 把 `ctx.connection.requestRejection()` 换成了 `admit()`（拒绝码新增 503）。插件优先用 `admit()`，缺失时回退到 `requestRejection()`，两者都没有则 fail-closed 返回 403。
+- **请求鉴权**：0.3 把 `ctx.connection.requestRejection()` 换成了 `admit()`（拒绝码新增 503）。`requestRejection()` 存在时插件继续调用它；0.3 已没有它，因此路由显式声明 `auth: 'required'`，由 web server 在进入 handler 之前完成鉴权。插件**不调用** `admit()`：它内部会解析 `connection.authentication`，第三方上下文需要额外注入才能用。两者都不存在时 fail-closed 返回 403。
 - **路由策略**：0.3 的 `webServer.register()` 新增 `auth` 字段并默认 `required`；插件显式传 `auth: 'required'`，0.2.2-rc.5 会忽略该字段，因此两版都由 Connection 鉴权。
-- **服务挂载时机**：0.3 起 web 服务与工具注册表在本插件之后挂载，`ctx.get()` 在 `apply` 时可能取不到。插件改用 `ctx.inject([...], …)` 延迟注册路由与工具（上下文没有 `inject` 时仍走一次性注册）。
+- **服务挂载时机**：web 服务在两版都在本插件之后挂载，工具注册表在 0.3 也如此，因此 `ctx.get()` 在 `apply` 时可能取不到。插件改用 `ctx.inject([...], …)` 延迟注册路由与工具（上下文没有 `inject` 时仍走一次性注册）。
 - 客户端半边不区分版本：0.2 的 React 18 与 0.3 的 React 19 都由浏览器模块表提供，插件只 `require('react')` 与 `react-dom`。
 
 运行 0.3.x 时另需 Node.js `^24.22.3 || >=26.13.1`（0.2.2-rc.5 为 `>=24.9.0`）—— 这是 DSH 自身的要求，与插件无关。
