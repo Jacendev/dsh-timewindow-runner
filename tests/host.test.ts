@@ -1046,3 +1046,162 @@ describe('route registration', () => {
     dispose();
   });
 });
+
+describe('connection fence across DSH releases', () => {
+  async function routeWith(connection: unknown, basePath = DEFAULT_ROUTE_PREFIX) {
+    const store = new RunnerStore({ memoryOnly: true, now: () => Date.parse(DEFAULT_TEST_NOW) });
+    await store.load();
+    const controller = new RunnerController({ store, now: () => Date.parse(DEFAULT_TEST_NOW) });
+    const routes: Array<{ auth?: string; path: string; handler: (req: unknown, res: unknown) => unknown }> = [];
+    const dispose = registerRoutes({
+      controller,
+      webServer: {
+        register(route: { kind: string; path: string; auth?: string; handler: (req: unknown, res: unknown) => unknown }) {
+          routes.push(route);
+          return () => undefined;
+        },
+      } as never,
+      ...(connection === undefined ? {} : { connection: connection as never }),
+      basePath,
+    });
+    return { route: routes[0]!, dispose };
+  }
+
+  it('leaves admission to the 0.3.0-rc.1 route policy instead of calling admit()', async () => {
+    // 0.3 declares `auth: 'required'` on the route, so the web server has already
+    // admitted the request. `admit()` must not be called from the handler: it
+    // resolves `connection.authentication`, which a third-party plugin does not
+    // inject, so the call throws and would refuse every valid request.
+    const { route, dispose } = await routeWith({
+      admit() {
+        throw new Error('admit must not be called from the handler');
+      },
+    });
+    const response = await invokeRoute(route, `${DEFAULT_ROUTE_PREFIX}/tasks`);
+    assert.equal(response.status, 200);
+    assert.equal(response.payload?.ok, true);
+    dispose();
+  });
+
+  it('falls back to the 0.2.2-rc.5 `requestRejection()` API', async () => {
+    const { route, dispose } = await routeWith({ requestRejection: () => 401 });
+    assert.equal((await invokeRoute(route, `${DEFAULT_ROUTE_PREFIX}/state`)).status, 401);
+    const allowed = await routeWith({ requestRejection: () => undefined });
+    assert.equal((await invokeRoute(allowed.route, `${DEFAULT_ROUTE_PREFIX}/state`)).status, 200);
+    allowed.dispose();
+    dispose();
+  });
+
+  it('resolves the Connection service per request so a late mount still authenticates', async () => {
+    let connection: unknown;
+    const { route, dispose } = await routeWith(() => connection as never);
+    assert.equal(
+      (await invokeRoute(route, `${DEFAULT_ROUTE_PREFIX}/state`)).status,
+      403,
+      'an unmounted fence fails closed',
+    );
+    connection = { requestRejection: () => 401 as const };
+    assert.equal((await invokeRoute(route, `${DEFAULT_ROUTE_PREFIX}/state`)).status, 401);
+    connection = { requestRejection: () => undefined };
+    assert.equal((await invokeRoute(route, `${DEFAULT_ROUTE_PREFIX}/state`)).status, 200);
+    dispose();
+  });
+
+  it('refuses when the fence exposes no admission method at all', async () => {
+    const { route, dispose } = await routeWith({});
+    assert.equal((await invokeRoute(route, `${DEFAULT_ROUTE_PREFIX}/state`)).status, 403);
+    dispose();
+  });
+
+  it('marks the route as authentication-required for 0.3.0-rc.1 route policy', async () => {
+    const { route, dispose } = await routeWith({ requestRejection: () => undefined });
+    assert.equal(route.auth, 'required');
+    dispose();
+  });
+});
+
+describe('deferred service acquisition', () => {
+  async function bootWithInject(): Promise<{
+    services: Record<string, unknown>;
+    pending: Array<{ dependencies: string[]; run: () => void }>;
+    routes: Array<{ path: string }>;
+    tools: unknown[];
+    close: () => Promise<void>;
+  }> {
+    const agent = fakeAgent('session-1');
+    const services: Record<string, unknown> = {
+      agents: { get: (id: string) => (id === agent.id ? agent : undefined), resume: async () => ({ agent }) },
+      sessions: { flush: async () => true },
+    };
+    const routes: Array<{ path: string }> = [];
+    const tools: unknown[] = [];
+    const ctx = fakeContext(services);
+    const pending: Array<{ dependencies: string[]; run: () => void }> = [];
+    (ctx as unknown as { inject: unknown }).inject = (dependencies: string[], callback: (scoped: FakeContext) => void) => {
+      pending.push({ dependencies, run: () => callback(ctx) });
+    };
+    const filePath = await statePath();
+    const dispose = apply(ctx as never, {
+      statePath: filePath,
+      language: 'zh',
+      now: () => Date.parse(DEFAULT_TEST_NOW),
+      executors: [
+        { name: '夜间档', startTime: '18:00', endTime: '09:00', timezone: 'Asia/Shanghai', defaultOverflowPolicy: 'pause' as const },
+      ],
+    }) as unknown as () => void;
+    const deadline = Date.now() + 3000;
+    while (ctx.intervals.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    return {
+      services,
+      pending,
+      routes,
+      tools,
+      close: async () => {
+        dispose();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      },
+    };
+  }
+
+  it('waits for the web server and the tool registry instead of probing once at apply', async () => {
+    const harness = await bootWithInject();
+    assert.equal(harness.routes.length, 0, 'the route waits for webServer');
+    assert.equal(harness.tools.length, 0, 'the tool waits for tools');
+    assert.deepEqual(
+      harness.pending.map((entry) => entry.dependencies).sort(),
+      [['tools'], ['webServer']],
+      'one deferred registration per late service',
+    );
+
+    harness.services.webServer = {
+      register(route: { path: string }) {
+        harness.routes.push(route);
+        return () => undefined;
+      },
+    };
+    harness.services.tools = {
+      register(definition: unknown) {
+        harness.tools.push(definition);
+        return () => undefined;
+      },
+    };
+    for (const entry of harness.pending.splice(0)) entry.run();
+
+    assert.equal(harness.routes.length, 1, 'the route registers once its service mounts');
+    assert.equal(harness.routes[0]?.path, DEFAULT_ROUTE_PREFIX);
+    assert.equal(harness.tools.length, 1, 'the tool registers once its service mounts');
+    assert.equal((harness.tools[0] as { name: string }).name, 'timewindow');
+    await harness.close();
+  });
+
+  it('keeps the plugin loadable when a deferred service never mounts', async () => {
+    const harness = await bootWithInject();
+    assert.equal(harness.routes.length, 0);
+    // No service is ever mounted: the deferred callbacks stay pending and the
+    // plugin still tears down cleanly.
+    await harness.close();
+    assert.equal(harness.pending.length, 2);
+  });
+});

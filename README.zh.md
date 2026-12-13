@@ -50,6 +50,17 @@ plugin_manager install_bundle https://github.com/Jacendev/dsh-timewindow-runner
 
 Host 模块是 `src/` 下的 TypeScript，经 `tsc` 编译为 `dist/` 下的纯 JavaScript，而编译产物已提交进本仓库，因此按上方式从 URL 安装无需构建、也无需构建授权。（使用编译后的入口是必需的：安装后的 bundle 位于 profile 的 `node_modules` 下，Node 会拒绝剥离 `.ts` 文件中的类型，直接加载源码会以 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` 失败。）Web 端是纯浏览器模块。
 
+## 兼容性
+
+同一份代码同时支持 **DSH 0.2.2-rc.5** 与 **0.3.0-rc.1 及之后的 0.3.x**（`package.json` 的 `engines.dsh` 声明为 `>=0.2.2-rc.5 <0.3.1-0`）。两版之间 DSH 改动了三处插件表面，插件在运行时按能力探测，而不是按版本分支：
+
+- **请求鉴权**：0.3 把 `ctx.connection.requestRejection()` 换成了 `admit()`（拒绝码新增 503）。插件优先用 `admit()`，缺失时回退到 `requestRejection()`，两者都没有则 fail-closed 返回 403。
+- **路由策略**：0.3 的 `webServer.register()` 新增 `auth` 字段并默认 `required`；插件显式传 `auth: 'required'`，0.2.2-rc.5 会忽略该字段，因此两版都由 Connection 鉴权。
+- **服务挂载时机**：0.3 起 web 服务与工具注册表在本插件之后挂载，`ctx.get()` 在 `apply` 时可能取不到。插件改用 `ctx.inject([...], …)` 延迟注册路由与工具（上下文没有 `inject` 时仍走一次性注册）。
+- 客户端半边不区分版本：0.2 的 React 18 与 0.3 的 React 19 都由浏览器模块表提供，插件只 `require('react')` 与 `react-dom`。
+
+运行 0.3.x 时另需 Node.js `^24.22.3 || >=26.13.1`（0.2.2-rc.5 为 `>=24.9.0`）—— 这是 DSH 自身的要求，与插件无关。
+
 ## 配置
 
 ```yaml

@@ -79,8 +79,40 @@ export function registerRoutes(deps) {
     const language = deps.language ?? 'zh';
     const logger = deps.logger;
     let warnedMissingConnection = false;
+    const connectionService = () => {
+        const source = deps.connection;
+        if (typeof source !== 'function')
+            return source;
+        try {
+            return source();
+        }
+        catch {
+            return undefined;
+        }
+    };
+    /**
+     * Decide whether this request reached the handler authenticated.
+     *
+     * 0.2.2-rc.5 has no route-level policy, so the plugin's own fence asks the
+     * Connection service (`requestRejection`). 0.3.0-rc.1 added `auth` and the
+     * route below declares `required`, so the web server has already admitted the
+     * request by the time the handler runs; re-checking through `admit()` there
+     * throws ("connection.authentication without inject") or refuses valid
+     * requests, so it is deliberately not called.
+     *
+     * @returns the refusal status, or `undefined` when the request may proceed.
+     */
+    const admissionStatus = (connection, req) => {
+        if (typeof connection.requestRejection === 'function') {
+            return connection.requestRejection({ headers: req.headers });
+        }
+        if (typeof connection.admit === 'function')
+            return undefined;
+        throw new Error('connection service exposes neither requestRejection() nor admit()');
+    };
     const authorize = (req, res) => {
-        if (!deps.connection) {
+        const connection = connectionService();
+        if (!connection) {
             // Fail closed: the connection fence is what authenticates the request.
             if (!warnedMissingConnection) {
                 warnedMissingConnection = true;
@@ -91,7 +123,7 @@ export function registerRoutes(deps) {
             return true;
         }
         try {
-            const rejection = deps.connection.requestRejection({ headers: req.headers });
+            const rejection = admissionStatus(connection, req);
             if (rejection === undefined)
                 return false;
             res.statusCode = rejection;
@@ -232,6 +264,11 @@ export function registerRoutes(deps) {
         // The web server matches `path === prefix || path.startsWith(`${prefix}/`)`,
         // so the registered prefix never carries a trailing slash.
         path: basePath,
+        // 0.3.0-rc.1 added a per-route authentication policy and defaults it to
+        // `required`; state it explicitly so the route stays authenticated even if
+        // a deployment changes that default. 0.2.2-rc.5 ignores the field, where
+        // `authorize()` above is the only fence — so both releases authenticate.
+        auth: 'required',
         handler: handler,
     });
 }

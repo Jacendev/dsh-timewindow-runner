@@ -137,13 +137,16 @@ export function apply(ctx, config = {}) {
     /* -------------------------------------------------------------- *
      * Harness access                                               *
      * -------------------------------------------------------------- */
-    function service(key) {
+    function serviceFrom(source, key) {
         try {
-            return ctx.get(key);
+            return source.get(key);
         }
         catch {
             return undefined;
         }
+    }
+    function service(key) {
+        return serviceFrom(ctx, key);
     }
     /** The agent registry, reached the Cordis way (property first, registry second). */
     function agentsService() {
@@ -313,14 +316,36 @@ export function apply(ctx, config = {}) {
      * Registration and lifecycle                                   *
      * -------------------------------------------------------------- */
     /** Run a registration factory inside the plugin's effect chain when possible. */
-    function effect(factory, label) {
-        if (typeof ctx.effect === 'function') {
-            ctx.effect(factory, label);
+    function effect(factory, label, scope = ctx) {
+        if (typeof scope.effect === 'function') {
+            scope.effect(factory, label);
             return;
         }
         const dispose = factory();
         if (typeof dispose === 'function')
             disposers.push(dispose);
+    }
+    /**
+     * Run a registration factory once `dependencies` are mounted.
+     *
+     * The web server mounts after this plugin on both supported releases, and the
+     * tool registry does too on 0.3.0-rc.1, so a one-shot `ctx.get()` at apply
+     * time can miss them and silently drop the route or the tool. Cordis
+     * `inject()` scopes the plugin and runs the callback when the services
+     * appear; a context without it (tests, older embeddings) keeps the one-shot
+     * attempt.
+     */
+    function whenReady(dependencies, factory, label) {
+        if (typeof ctx.inject === 'function') {
+            try {
+                ctx.inject(dependencies, (scoped) => effect(() => factory(scoped), label, scoped));
+                return;
+            }
+            catch (error) {
+                logger.warn(`timewindow-runner: could not wait for ${dependencies.join(', ')}; registering immediately`, error);
+            }
+        }
+        effect(() => factory(ctx), label);
     }
     const disposers = [];
     effect(() => {
@@ -343,22 +368,23 @@ export function apply(ctx, config = {}) {
             }
         };
     }, 'timewindow-runner: listeners');
-    effect(() => {
-        const webServer = service('webServer');
+    whenReady(['webServer'], (scope) => {
+        const webServer = serviceFrom(scope, 'webServer') ?? service('webServer');
         if (!webServer || typeof webServer.register !== 'function')
             return () => undefined;
-        const connection = service('connection');
+        // The Connection service is resolved per request: on both releases it can
+        // be mounted after the route and is what authenticates every call.
         return registerRoutes({
             controller,
             webServer,
-            ...(connection ? { connection } : {}),
+            connection: () => service('connection'),
             logger,
             language,
             basePath: DEFAULT_ROUTE_PREFIX,
         });
     }, 'timewindow-runner: rpc route');
-    effect(() => {
-        const tools = service('tools');
+    whenReady(['tools'], (scope) => {
+        const tools = serviceFrom(scope, 'tools') ?? service('tools');
         if (!tools || typeof tools.register !== 'function')
             return () => undefined;
         return tools.register(createTimeWindowTool(controller, language));

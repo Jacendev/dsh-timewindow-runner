@@ -38,6 +38,14 @@ interface ServicesLike extends HostContextLike {
   interval?(callback: () => void, delay: number): () => void;
   timeout?(callback: () => void, delay: number): () => void;
   effect?(factory: () => unknown, label?: string): unknown;
+  /**
+   * Scope `dependencies` and run `callback` once every one of them is mounted.
+   *
+   * Present on the Cordis releases this plugin targets (4.1 and 4.2) but not on
+   * a bare test context, so registration helpers fall back to a one-shot
+   * attempt when it is missing.
+   */
+  inject?(dependencies: string[], callback: (scoped: ServicesLike) => void): unknown;
 }
 
 export interface TimeWindowRunnerConfig {
@@ -166,12 +174,16 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): (
    * Harness access                                               *
    * -------------------------------------------------------------- */
 
-  function service<T>(key: string): T | undefined {
+  function serviceFrom<T>(source: ServicesLike, key: string): T | undefined {
     try {
-      return ctx.get(key) as T | undefined;
+      return source.get(key) as T | undefined;
     } catch {
       return undefined;
     }
+  }
+
+  function service<T>(key: string): T | undefined {
+    return serviceFrom<T>(ctx, key);
   }
 
   /** The agent registry, reached the Cordis way (property first, registry second). */
@@ -340,13 +352,35 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): (
    * -------------------------------------------------------------- */
 
   /** Run a registration factory inside the plugin's effect chain when possible. */
-  function effect(factory: () => unknown, label: string): void {
-    if (typeof ctx.effect === 'function') {
-      ctx.effect(factory, label);
+  function effect(factory: () => unknown, label: string, scope: ServicesLike = ctx): void {
+    if (typeof scope.effect === 'function') {
+      scope.effect(factory, label);
       return;
     }
     const dispose = factory();
     if (typeof dispose === 'function') disposers.push(dispose as () => void);
+  }
+
+  /**
+   * Run a registration factory once `dependencies` are mounted.
+   *
+   * The web server mounts after this plugin on both supported releases, and the
+   * tool registry does too on 0.3.0-rc.1, so a one-shot `ctx.get()` at apply
+   * time can miss them and silently drop the route or the tool. Cordis
+   * `inject()` scopes the plugin and runs the callback when the services
+   * appear; a context without it (tests, older embeddings) keeps the one-shot
+   * attempt.
+   */
+  function whenReady(dependencies: string[], factory: (scope: ServicesLike) => unknown, label: string): void {
+    if (typeof ctx.inject === 'function') {
+      try {
+        ctx.inject(dependencies, (scoped) => effect(() => factory(scoped), label, scoped));
+        return;
+      } catch (error) {
+        logger.warn(`timewindow-runner: could not wait for ${dependencies.join(', ')}; registering immediately`, error);
+      }
+    }
+    effect(() => factory(ctx), label);
   }
 
   const disposers: Array<() => void> = [];
@@ -373,22 +407,23 @@ export function apply(ctx: ServicesLike, config: TimeWindowRunnerConfig = {}): (
     };
   }, 'timewindow-runner: listeners');
 
-  effect(() => {
-    const webServer = service<WebServerLike>('webServer');
+  whenReady(['webServer'], (scope) => {
+    const webServer = serviceFrom<WebServerLike>(scope, 'webServer') ?? service<WebServerLike>('webServer');
     if (!webServer || typeof webServer.register !== 'function') return () => undefined;
-    const connection = service<ConnectionLike>('connection');
+    // The Connection service is resolved per request: on both releases it can
+    // be mounted after the route and is what authenticates every call.
     return registerRoutes({
       controller,
       webServer,
-      ...(connection ? { connection } : {}),
+      connection: () => service<ConnectionLike>('connection'),
       logger,
       language,
       basePath: DEFAULT_ROUTE_PREFIX,
     });
   }, 'timewindow-runner: rpc route');
 
-  effect(() => {
-    const tools = service<{ register(definition: unknown, options?: unknown): () => void }>('tools');
+  whenReady(['tools'], (scope) => {
+    const tools = serviceFrom<{ register(definition: unknown): () => void }>(scope, 'tools') ?? service<{ register(definition: unknown): () => void }>('tools');
     if (!tools || typeof tools.register !== 'function') return () => undefined;
     return tools.register(createTimeWindowTool(controller, language));
   }, 'timewindow-runner: agent tool');

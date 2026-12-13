@@ -31,17 +31,62 @@ interface ServerResponseLike {
 }
 
 export interface WebServerLike {
-  register(route: { kind: 'exact' | 'prefix'; path: string; handler: (req: never, res: never) => unknown }): () => void;
+  register(route: {
+    kind: 'exact' | 'prefix';
+    path: string;
+    handler: (req: never, res: never) => unknown;
+    /** 0.3.0-rc.1 route authentication policy; older releases ignore it. */
+    auth?: 'anonymous' | 'required' | 'deny';
+  }): () => void;
 }
 
+/**
+ * One authentication decision from the Connection service.
+ *
+ * DSH 0.3 replaced `requestRejection()` with `admit()`, which answers with the
+ * Peer the request speaks for or the status that refuses it; 0.3 also accepts
+ * 503 for a deployment whose verifiers are not mounted yet.
+ */
+export interface ConnectionAdmissionLike {
+  readonly rejection?: 401 | 403 | 503;
+  readonly peer?: unknown;
+}
+
+interface ConnectionRequestLike {
+  headers: unknown;
+  method?: string;
+  url?: string;
+}
+
+/**
+ * The Connection service as either release exposes it.
+ *
+ * Both members are optional because one of them is always absent: 0.2.2-rc.5
+ * ships `requestRejection()`, 0.3.0-rc.1 and later ship `admit()`. The plugin
+ * supports both releases from one build, so it probes at call time.
+ *
+ * Only `requestRejection()` is called: on 0.3 the route itself declares
+ * `auth: 'required'`, so the web server admits the request before the handler
+ * runs. `admit()` is not an alternative there — it resolves another service
+ * (`connection.authentication`) that a third-party plugin would have to inject,
+ * and calling it from the handler refuses perfectly valid requests.
+ */
 export interface ConnectionLike {
-  requestRejection(request: { headers: unknown }): 401 | 403 | undefined;
+  admit?(request: ConnectionRequestLike): ConnectionAdmissionLike | undefined;
+  requestRejection?(request: { headers: unknown }): 401 | 403 | undefined;
 }
 
 export interface RoutesDeps {
   controller: RunnerController;
   webServer: WebServerLike;
-  connection?: ConnectionLike;
+  /**
+   * The Connection service, or a getter for it.
+   *
+   * A getter is preferred: the service is mounted after this plugin on both
+   * supported releases, so a value captured at registration time can be
+   * `undefined` for the lifetime of the plugin.
+   */
+  connection?: ConnectionLike | (() => ConnectionLike | undefined);
   logger?: RouteLoggerLike;
   language?: 'zh' | 'en';
   /** Absolute route prefix, e.g. `/timewindow-runner`. */
@@ -125,8 +170,39 @@ export function registerRoutes(deps: RoutesDeps): () => void {
   const logger = deps.logger;
   let warnedMissingConnection = false;
 
+  const connectionService = (): ConnectionLike | undefined => {
+    const source = deps.connection;
+    if (typeof source !== 'function') return source;
+    try {
+      return source();
+    } catch {
+      return undefined;
+    }
+  };
+
+  /**
+   * Decide whether this request reached the handler authenticated.
+   *
+   * 0.2.2-rc.5 has no route-level policy, so the plugin's own fence asks the
+   * Connection service (`requestRejection`). 0.3.0-rc.1 added `auth` and the
+   * route below declares `required`, so the web server has already admitted the
+   * request by the time the handler runs; re-checking through `admit()` there
+   * throws ("connection.authentication without inject") or refuses valid
+   * requests, so it is deliberately not called.
+   *
+   * @returns the refusal status, or `undefined` when the request may proceed.
+   */
+  const admissionStatus = (connection: ConnectionLike, req: ServerRequestLike): 401 | 403 | undefined => {
+    if (typeof connection.requestRejection === 'function') {
+      return connection.requestRejection({ headers: req.headers });
+    }
+    if (typeof connection.admit === 'function') return undefined;
+    throw new Error('connection service exposes neither requestRejection() nor admit()');
+  };
+
   const authorize = (req: ServerRequestLike, res: ServerResponseLike): boolean => {
-    if (!deps.connection) {
+    const connection = connectionService();
+    if (!connection) {
       // Fail closed: the connection fence is what authenticates the request.
       if (!warnedMissingConnection) {
         warnedMissingConnection = true;
@@ -137,7 +213,7 @@ export function registerRoutes(deps: RoutesDeps): () => void {
       return true;
     }
     try {
-      const rejection = deps.connection.requestRejection({ headers: req.headers });
+      const rejection = admissionStatus(connection, req);
       if (rejection === undefined) return false;
       res.statusCode = rejection;
       res.end();
@@ -267,6 +343,11 @@ export function registerRoutes(deps: RoutesDeps): () => void {
     // The web server matches `path === prefix || path.startsWith(`${prefix}/`)`,
     // so the registered prefix never carries a trailing slash.
     path: basePath,
+    // 0.3.0-rc.1 added a per-route authentication policy and defaults it to
+    // `required`; state it explicitly so the route stays authenticated even if
+    // a deployment changes that default. 0.2.2-rc.5 ignores the field, where
+    // `authorize()` above is the only fence — so both releases authenticate.
+    auth: 'required',
     handler: handler as never,
   });
 }

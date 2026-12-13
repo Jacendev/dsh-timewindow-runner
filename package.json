@@ -43,6 +43,7 @@
     "typescript": "^5.9.0"
   },
   "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.1-0",
     "node": ">=22.18"
   },
   "license": "MIT"

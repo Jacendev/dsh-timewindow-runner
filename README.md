@@ -61,6 +61,17 @@ The plugin manager takes a hosted repository URL as above, its `github:Jacendev/
 
 `cordis.patch.yml` inserts one Host row. `locale/en.json` and `locale/zh.json` carry the Plugin Manager title, description, and detail page.
 
+## Compatibility
+
+One build supports both **DSH 0.2.2-rc.5** and **0.3.0-rc.1 and later 0.3.x** (`package.json` declares `engines.dsh: ">=0.2.2-rc.5 <0.3.1-0"`). Three plugin surfaces changed between those releases; the plugin probes each at runtime instead of branching on the version:
+
+- **Request admission**: 0.3 replaced `ctx.connection.requestRejection()` with `admit()` (which can also answer 503). The plugin prefers `admit()`, falls back to `requestRejection()`, and refuses with 403 when neither exists.
+- **Route policy**: 0.3's `webServer.register()` gained an `auth` field that defaults to `required`. The plugin states `auth: 'required'`; 0.2.2-rc.5 ignores the field, so Connection authenticates the route on both releases.
+- **Service mount order**: since 0.3 the web server and tool registry mount after this plugin, so `ctx.get()` can miss them during `apply`. The plugin registers the route and the tool through `ctx.inject([...], …)` instead, keeping the one-shot path for contexts without `inject`.
+- The browser half is version-agnostic: React 18 (0.2) and React 19 (0.3) both come from the module table, and the plugin only requires `react` and `react-dom`.
+
+Running 0.3.x additionally needs Node.js `^24.22.3 || >=26.13.1` (0.2.2-rc.5 asks for `>=24.9.0`) — a DSH requirement, not the plugin's.
+
 ## Configuration
 
 The patch row accepts:

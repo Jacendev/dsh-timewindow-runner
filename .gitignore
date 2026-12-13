@@ -11,3 +11,4 @@ SPEC.md
 
 # Local tooling scratch space
 .commandcode/
+.compat-check/
